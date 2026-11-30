@@ -10,6 +10,7 @@
 char g_ClientIPs[MAXPLAYERS+1][36];
 ConVar g_hAPIKey;
 ConVar g_hGeocodeAPIKey;
+ConVar g_hGaodeAPIKey;
 
 // 使用全局数组存储待处理的客户端信息
 enum struct ClientInfo {
@@ -25,39 +26,140 @@ public Plugin myinfo = {
     name = "Connect info",
     author = "HoongDou",
     description = "Print SteamID and IP in chat via HTTP requests with REST in Pawn",
-    version = "2.2", 
-    url = ""
+    version = "2.4", 
+    url = "https://github.com/HoongDou/L4D2-HoongDou-Project"
 };
 
 public void OnPluginStart() {
     AutoExecConfig(true, "ip_data_api");
+    g_hGaodeAPIKey = CreateConVar("sm_gaode_apikey", "", "API key for Gaode (restapi.amap.com)", FCVAR_PROTECTED | FCVAR_NOTIFY);
     g_hAPIKey = CreateConVar("sm_ipdata_apikey", "", "API key for ipdata.co", FCVAR_PROTECTED | FCVAR_NOTIFY);
     g_hGeocodeAPIKey = CreateConVar("sm_geocode_apikey", "", "API key for geocode.maps.co", FCVAR_PROTECTED | FCVAR_NOTIFY);
     
+    g_hGaodeAPIKey.AddChangeHook(OnGaodeAPIKeyChanged);
     g_hAPIKey.AddChangeHook(OnAPIKeyChanged);
     g_hGeocodeAPIKey.AddChangeHook(OnGeocodeAPIKeyChanged);
     
     HookEvent("player_disconnect", Event_PlayerDisconnect, EventHookMode_Pre);
 }
 
-public void OnClientPutInServer(int client) {
+public void OnClientPostAdminCheck(int client) {
+    if (IsFakeClient(client)) {
+        return;
+    }
+
+    char ipAddress[32];
+    GetClientIP(client, ipAddress, sizeof(ipAddress));
+    strcopy(g_ClientIPs[client], sizeof(g_ClientIPs[]), ipAddress);
+
+    // 优先尝试高德API
+    char gaodeApiKey[64];
+    g_hGaodeAPIKey.GetString(gaodeApiKey, sizeof(gaodeApiKey));
+    
+    if (strlen(gaodeApiKey) > 0) {
+        char url[512];
+        Format(url, sizeof(url), "/v3/ip?ip=%s&key=%s", ipAddress, gaodeApiKey);
+
+        HTTPClient clientObj = new HTTPClient("https://restapi.amap.com");
+        clientObj.SetHeader("User-Agent", "Mozilla/5.0 (compatible; MyBot/1.0)");
+
+        clientObj.Get(url, GaodeRequestCallback, client);
+    } else {
+        // 如果没有配置高德API key，直接使用ipdata.co
+        char apiKey[64];
+        g_hAPIKey.GetString(apiKey, sizeof(apiKey));
+        
+        if (strlen(apiKey) > 0) {
+            FallbackToIPData(client);
+        }
+    }
+}
+
+public void GaodeRequestCallback(HTTPResponse response, int client) {
+    if (response.Status != HTTPStatus_OK) {
+        #if defined DEBUG
+        LogError("Gaode API request failed with status: %d, falling back to ipdata.co", response.Status);
+        #endif
+        FallbackToIPData(client);
+        return;
+    }
+
+    char responseBody[4096];
+    response.Data.ToString(responseBody, sizeof(responseBody));
+
+    JSONObject jsonObject = JSONObject.FromString(responseBody);
+    if (jsonObject == null) {
+        LogError("Failed to parse Gaode JSON response, falling back to ipdata.co");
+        FallbackToIPData(client);
+        return;
+    }
+
+    char status[8], info[64], infocode[16], province[64], city[64], adcode[16];
+    jsonObject.GetString("status", status, sizeof(status));
+    jsonObject.GetString("info", info, sizeof(info));
+    jsonObject.GetString("infocode", infocode, sizeof(infocode));
+    jsonObject.GetString("province", province, sizeof(province));
+    jsonObject.GetString("city", city, sizeof(city));
+    jsonObject.GetString("adcode", adcode, sizeof(adcode));
+    
+    delete jsonObject;
+
+    // 检查高德API返回的状态
+    // 1. status 必须为 "1"
+    // 2. info 必须为 "OK"
+    // 3. infocode 必须为 "10000"
+    if (!StrEqual(status, "1") || !StrEqual(info, "OK") || !StrEqual(infocode, "10000")) {
+        #if defined DEBUG
+        LogMessage("Gaode API returned error: status=%s, info=%s, infocode=%s, falling back to ipdata.co", 
+                   status, info, infocode);
+        #endif
+        LogError("Gaode API Error - status: %s, info: %s, infocode: %s", status, info, infocode);
+        FallbackToIPData(client);
+        return;
+    }
+
+    // 检查是否为国外IP（province、city、adcode 任一为空）
+    // 高德对国外IP返回 status=1, info=OK, infocode=10000 但 province/city/adcode 都是空标签
+    if (strlen(province) == 0 || strlen(city) == 0 || strlen(adcode) == 0) {
+        #if defined DEBUG
+        LogMessage("IP %s is outside China (province='%s', city='%s', adcode='%s'), falling back to ipdata.co", 
+                   g_ClientIPs[client], province, city, adcode);
+        #endif
+        FallbackToIPData(client);
+        return;
+    }
+
+    // 国内IP，直接显示高德数据
+    char userSteamID[32];
+    GetClientAuthId(client, AuthId_Steam2, userSteamID, sizeof(userSteamID));
+    
+    // 对于直辖市，province和city可能相同，只显示一次
+    if (StrEqual(province, city)) {
+        PrintToChatAll("\x05%N \x03<%s>\x01 connected \nFrom\x05[\x03CN \x01 %s\x05]\x04 %s", 
+                       client, userSteamID, city, g_ClientIPs[client]);
+    } else {
+        PrintToChatAll("\x05%N \x03<%s>\x01 connected \nFrom\x05[\x03CN \x01 %s, %s\x05]\x04 %s", 
+                       client, userSteamID, province, city, g_ClientIPs[client]);
+    }
+}
+
+// 回退到 ipdata.co API
+void FallbackToIPData(int client) {
     char apiKey[64];
     g_hAPIKey.GetString(apiKey, sizeof(apiKey));
 
-    if (!IsFakeClient(client) && strlen(apiKey) > 0) {
-        char ipAddress[32];
-        GetClientIP(client, ipAddress, sizeof(ipAddress));
-        
-        strcopy(g_ClientIPs[client], sizeof(g_ClientIPs[]), ipAddress);
-        
-        char url[512];
-        Format(url, sizeof(url), "%s?api-key=%s", ipAddress, apiKey);
-
-        HTTPClient clientObj = new HTTPClient("https://api.ipdata.co");
-        clientObj.SetHeader("User-Agent", "Mozilla/5.0 (compatible; MyBot/1.0)");
-
-        clientObj.Get(url, HttpRequestCallback, client);
+    if (strlen(apiKey) == 0) {
+        LogError("ipdata.co API key not configured");
+        return;
     }
+
+    char url[512];
+    Format(url, sizeof(url), "%s?api-key=%s", g_ClientIPs[client], apiKey);
+
+    HTTPClient clientObj = new HTTPClient("https://api.ipdata.co");
+    clientObj.SetHeader("User-Agent", "Mozilla/5.0 (compatible; MyBot/1.0)");
+
+    clientObj.Get(url, HttpRequestCallback, client);
 }
 
 public void HttpRequestCallback(HTTPResponse response, int client) {
@@ -229,6 +331,10 @@ public void Event_PlayerDisconnect(Event event, const char[] name, bool dontBroa
     if (StrContains(statusMessage, "crashed", false) != -1) {
         PrintToChatAll("\x05%s \x01 crashed!", playerName);
     }
+}
+
+public void OnGaodeAPIKeyChanged(ConVar convar, const char[] oldValue, const char[] newValue) {
+    LogMessage("Gaode API key changed from '%s' to '%s'", oldValue, newValue);
 }
 
 public void OnAPIKeyChanged(ConVar convar, const char[] oldValue, const char[] newValue) {
