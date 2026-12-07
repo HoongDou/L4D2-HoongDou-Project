@@ -5,6 +5,7 @@
 #include <sdktools>
 #include <left4dhooks>
 #include <datapack>
+#include <profiler>
 
 #undef REQUIRE_EXTENSIONS
 #include <builtinvotes>
@@ -22,7 +23,8 @@ native bool IsInReady();
 // ====================================================================================================
 
 
-#define VERSION "5.5.1-test12-burst"
+#define VERSION "5.5.1-test12-burst-fix1r4-diag"
+#define T12_DIAG_DEFAULT_ENABLED "0"
 #define DEBUG 1
 
 #define NAV_PER_FRAME 32
@@ -100,7 +102,7 @@ native bool IsInReady();
 
 public Plugin myinfo = 
 {
-    name = "L4D2 SI Spawn Control",
+    name = "L4D2 SI Spawn Control test12 [Fix1+Diag]",
     author = "HoongDou",
     description = "用于导演系统和nav的刷特，保证优先高处刷特和不在视野范围内",
     version = VERSION
@@ -314,6 +316,41 @@ PendingSIVote g_PendingVote;
 int g_iVoteGeneration;
 Handle g_hVoteWatchdogTimer;
 
+// Formal Fix 1: Independent Team 3 Dead-SI-Bot Capacity Reconciliation (Duty 1) & Retry/Backoff Control (Duty 2)
+// Explicit TrySpawnValidatedSlot outcome codes (avoids using g_sFailReason strings for control flow)
+#define SPAWN_TRY_OK           0   // Spawn succeeded (SLOT_PENDING)
+#define SPAWN_TRY_SLOT_FAIL    1   // Single-slot failure (Pass 1 continues to healthy slots when Fix1 active)
+#define SPAWN_TRY_GLOBAL_PAUSE 2   // Global pause/block (cutoff, MaxClients full, or active bot-kick wait -> Pass 1 breaks)
+
+// Combined defaults validated on c2m1: reclaim=1, backoff=0.15, maxfails=3; all remain independently configurable.
+ConVar g_cvReclaimDeadSIBots, g_cvReclaimTimeout, g_cvRetryBackoffSec, g_cvSlotMaxFails;
+bool g_bReclaimDeadSIBots;
+float g_fReclaimTimeout;
+float g_fRetryBackoffSec;
+int g_iSlotMaxFails;
+
+// Duty 1 state (per-wave / cleared on Reset & FinishWave)
+bool g_bWaitingDeadBotKick;
+bool g_bWaveReclaimTimedOut;
+int g_iKickWaitCount;
+int g_iKickWaitUids[MAXPLAYERS + 1];
+float g_fKickWaitStarted;
+
+// Duty 2 per-slot state (per-wave)
+int g_iSlotCreateFails[MAXPLAYERS + 1];
+float g_fSlotRetryAfter[MAXPLAYERS + 1];
+bool g_bSlotRetainedOnFail[MAXPLAYERS + 1];
+
+// Formal Fix 1 telemetry (session-scoped)
+int g_iFix1ReclaimPreTriggers, g_iFix1ReclaimFallbackTriggers;
+int g_iFix1ReclaimBotsKicked, g_iFix1ReclaimBotsObservedInQ, g_iFix1ReclaimNoEligible;
+int g_iFix1ReclaimCleared, g_iFix1ReclaimTimeouts, g_iFix1ReclaimWaitSkips;
+float g_fFix1ReclaimWaitMsSum, g_fFix1ReclaimWaitMsMax;
+int g_iFix1RetryCooldownSkips, g_iFix1RetrySlotTerminals;
+int g_iFix1RetainedPoints, g_iFix1RetainedExpired;
+
+#include "test12_diag_metrics.inc"
+
 
 // ====================================================================================================
 // >> MAIN FUNCTIONS
@@ -325,6 +362,10 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
     MarkNativeAsOptional("L4D2Direct_GetTerrorNavAreaFlow");
     MarkNativeAsOptional("IsInReady");
     MarkNativeAsOptional("CancelBuiltinVote");
+    MarkNativeAsOptional("Profiler.Profiler");
+    MarkNativeAsOptional("Profiler.Start");
+    MarkNativeAsOptional("Profiler.Stop");
+    MarkNativeAsOptional("Profiler.Time.get");
     return APLRes_Success;
 }
 
@@ -367,6 +408,12 @@ public void OnPluginStart()
     g_cvBurstFrame   = CreateConVar("l4d2_si_spawn_control_burst_per_frame", "2", "Maximum native calls per frame (soft budget may reduce this).", _, true, 1.0, true, 2.0);
     g_cvBurstBudget  = CreateConVar("l4d2_si_spawn_control_burst_budget_ms", "4", "Soft release work budget per frame; one native may overrun.", _, true, 1.0, true, 10.0);
 
+    // Formal Fix 1 ConVars: enable the tested combined configuration by default; zero values retain rollback controls.
+    g_cvReclaimDeadSIBots = CreateConVar("l4d2_si_spawn_control_reclaim_dead_si_bots", "1", "Duty 1: 1=reconcile Team 3 capacity before/after spawn by kicking whitelisted dead ordinary SI bots (1..6) and waiting disconnect; 0=off.", _, true, 0.0, true, 1.0);
+    g_cvReclaimTimeout    = CreateConVar("l4d2_si_spawn_control_reclaim_timeout_sec", "0.5", "Duty 1: max seconds to wait for kicked dead ordinary SI bots to leave Team 3 before latching per-wave timeout guard.", _, true, 0.05, true, 2.0);
+    g_cvRetryBackoffSec   = CreateConVar("l4d2_si_spawn_control_retry_backoff_sec", "0.15", "Duty 2: per-slot failure backoff base seconds (e.g. 0.15 -> 0.15s/0.30s); 0.0 disables cooldown.", _, true, 0.0, true, 2.0);
+    g_cvSlotMaxFails      = CreateConVar("l4d2_si_spawn_control_slot_max_fails", "3", "Duty 2: max failed create calls per slot per wave before terminal SLOT_CREATE_FAILED (e.g. 3); 0 disables cap.", _, true, 0.0, true, 20.0);
+
     // 解锁并同步原生 ConVar
     g_h_zMaxPlayerZombies = FindConVar("z_max_player_zombies");
     if (g_h_zMaxPlayerZombies != null)
@@ -394,6 +441,10 @@ public void OnPluginStart()
     g_cvMaxSpawnDist.AddChangeHook(ConVarChanged);
     g_cvMaxFlowDiff.AddChangeHook(ConVarChanged);
     g_cvNumGroups.AddChangeHook(ConVarChanged);
+    g_cvReclaimDeadSIBots.AddChangeHook(ConVarChanged);
+    g_cvReclaimTimeout.AddChangeHook(ConVarChanged);
+    g_cvRetryBackoffSec.AddChangeHook(ConVarChanged);
+    g_cvSlotMaxFails.AddChangeHook(ConVarChanged);
     
     // 注册事件钩子
     HookEvent("round_start", Event_OnRoundStart, EventHookMode_PostNoCopy);
@@ -414,6 +465,9 @@ public void OnPluginStart()
     RegConsoleCmd("sm_spitter", Cmd_QuickSpitter, "快速查看或修改 Spitter 上限: !spitter [数量]");
     RegConsoleCmd("sm_jockey",  Cmd_QuickJockey,  "快速查看或修改 Jockey 上限: !jockey [数量]");
     RegConsoleCmd("sm_charger", Cmd_QuickCharger, "快速查看或修改 Charger 上限: !charger [数量]");
+    RegAdminCmd("sm_t12fix1_status", Cmd_Fix1Status, ADMFLAG_GENERIC, "Show formal Fix 1 (Team 3 capacity reclaim & retry backoff) status and counters.");
+    RegAdminCmd("sm_t12fix1_dump",   Cmd_Fix1Dump,   ADMFLAG_GENERIC, "Dump full diag + Fix 1 summary report: sm_t12fix1_dump [tag]");
+    RegAdminCmd("sm_t12fix1_reset",  Cmd_Fix1Reset,  ADMFLAG_GENERIC, "Reset formal Fix 1 telemetry counters.");
 
     // 初始化 Gamedata
     InitGamedata();
@@ -421,6 +475,11 @@ public void OnPluginStart()
     RefreshReadyUpBinding();
     GetCvars();
     SyncMaxSpecialsCvar();
+    Diag_Init();
+    // Ensure temporary r5 deadbot_exp is never active in formal Fix 1 build
+    if (g_cvDiagDeadBotExp != null) g_cvDiagDeadBotExp.SetInt(0);
+    g_bDiagDeadBotExp = false;
+    ResetFix1Telemetry();
 }
 
 public void OnAllPluginsLoaded()
@@ -484,6 +543,8 @@ public void OnConfigsExecuted()
 public void OnMapStart() 
 { 
     Reset(); 
+    Diag_ResetAllStats();
+    ResetFix1Telemetry();
     g_bFinalMap = L4D_IsMissionFinalMap();
     g_hMapSyncTimer = CreateTimer(1.0, Timer_SetMaxSpecials, _, TIMER_FLAG_NO_MAPCHANGE);
 }
@@ -498,6 +559,11 @@ public void OnMapEnd()
     delete g_hVoteWatchdogTimer;
     g_iVoteGeneration++;
     Reset(); 
+    if (g_bDiagEnabled)
+    {
+        Diag_EmitSessionReport("map_end");
+        EmitFix1Summary("map_end");
+    }
 }
 
 // ====================================================================================================
@@ -646,6 +712,220 @@ bool TryQueueDeadBotKick()
 }
 
 // ====================================================================================================
+// >> FORMAL FIX 1: TEAM 3 DEAD-SI-BOT CAPACITY RECONCILIATION (DUTY 1) & RETRY CONTROL (DUTY 2)
+// ====================================================================================================
+
+void ResetFix1Telemetry()
+{
+    g_iFix1ReclaimPreTriggers = 0;
+    g_iFix1ReclaimFallbackTriggers = 0;
+    g_iFix1ReclaimBotsKicked = 0;
+    g_iFix1ReclaimBotsObservedInQ = 0;
+    g_iFix1ReclaimNoEligible = 0;
+    g_iFix1ReclaimCleared = 0;
+    g_iFix1ReclaimTimeouts = 0;
+    g_iFix1ReclaimWaitSkips = 0;
+    g_fFix1ReclaimWaitMsSum = 0.0;
+    g_fFix1ReclaimWaitMsMax = 0.0;
+    g_iFix1RetryCooldownSkips = 0;
+    g_iFix1RetrySlotTerminals = 0;
+    g_iFix1RetainedPoints = 0;
+    g_iFix1RetainedExpired = 0;
+}
+
+void ResetDeadBotKickWait()
+{
+    g_bWaitingDeadBotKick = false;
+    g_bWaveReclaimTimedOut = false;
+    g_iKickWaitCount = 0;
+    g_fKickWaitStarted = 0.0;
+}
+
+bool IsRetryControlActive()
+{
+    return (g_fRetryBackoffSec > 0.0 || g_iSlotMaxFails > 0);
+}
+
+// Strict 8-point whitelist: refuses to kick if m_isGhost or m_zombieClass is missing.
+// Never touches alive SI, Tank(8), Witch(7), Ghost, Humans, Spectators, or Survivor bots.
+bool IsWhitelistedDeadOrdinarySIBot(int c, bool &alreadyInKickQ)
+{
+    alreadyInKickQ = false;
+    if (c <= 0 || c > MaxClients) return false;
+    if (!IsClientInGame(c) || !IsFakeClient(c)) return false;
+    if (GetClientTeam(c) != 3) return false;
+    if (IsPlayerAlive(c)) return false;
+    if (!IsValidEntity(c)) return false;
+    if (!HasEntProp(c, Prop_Send, "m_isGhost") || GetEntProp(c, Prop_Send, "m_isGhost") != 0) return false;
+    if (!HasEntProp(c, Prop_Send, "m_zombieClass")) return false;
+    int zc = GetEntProp(c, Prop_Send, "m_zombieClass");
+    if (zc < 1 || zc >= SI_CLASS_SIZE) return false;
+    alreadyInKickQ = IsClientInKickQueue(c);
+    return true;
+}
+
+// Returns true if still waiting for kicked/observed dead ordinary SI bots to leave Team 3.
+bool PollDeadBotKickWait()
+{
+    if (!g_bWaitingDeadBotKick) return false;
+
+    int remaining = 0;
+    for (int i = 0; i < g_iKickWaitCount; i++)
+    {
+        int c = GetClientOfUserId(g_iKickWaitUids[i]);
+        if (c > 0 && IsClientInGame(c) && GetClientTeam(c) == 3)
+        {
+            remaining++;
+        }
+    }
+
+    float waitMs = FloatMax(0.0, (GetEngineTime() - g_fKickWaitStarted) * 1000.0);
+    if (remaining == 0)
+    {
+        g_bWaitingDeadBotKick = false;
+        g_iKickWaitCount = 0;
+        g_iFix1ReclaimCleared++;
+        g_fFix1ReclaimWaitMsSum += waitMs;
+        if (waitMs > g_fFix1ReclaimWaitMsMax) g_fFix1ReclaimWaitMsMax = waitMs;
+        return false;
+    }
+
+    if (waitMs >= g_fReclaimTimeout * 1000.0)
+    {
+        // Per-wave latch prevents repeated 0.5s wait -> timeout -> wait loops consuming the release window.
+        // Note: clearing our wait list ends local gating; already-issued engine KickClient calls cannot be undone.
+        g_bWaitingDeadBotKick = false;
+        g_iKickWaitCount = 0;
+        g_bWaveReclaimTimedOut = true;
+        g_iFix1ReclaimTimeouts++;
+        return false;
+    }
+
+    return true;
+}
+
+// Duty 1: Active pre-spawn check (isFallback=false) & wrong_team fallback (isFallback=true).
+// Trigger threshold t3Total >= zMax is an operational heuristic, not a proven exact engine full-team predicate.
+// Returns true if global KICK_WAIT is now active and spawn initiation should pause until disconnect confirmation.
+bool TryReconcileTeam3Capacity(bool isFallback)
+{
+    if (!g_bReclaimDeadSIBots || g_bWaveReclaimTimedOut) return false;
+
+    if (PollDeadBotKickWait())
+    {
+        g_iFix1ReclaimWaitSkips++;
+        return true;
+    }
+
+    int zMax = (g_h_zMaxPlayerZombies != null) ? g_h_zMaxPlayerZombies.IntValue : -1;
+    if (zMax <= 0) return false;
+
+    int t3Total = 0;
+    for (int c = 1; c <= MaxClients; c++)
+    {
+        if (IsClientInGame(c) && GetClientTeam(c) == 3) t3Total++;
+    }
+    if (!isFallback && t3Total < zMax) return false;
+
+    // B1: Reclaim all currently whitelisted dead ordinary SI bots; observe already-queued ones without duplicate kicks.
+    g_iKickWaitCount = 0;
+    int newlyKicked = 0;
+    int observedInQ = 0;
+    for (int c = 1; c <= MaxClients; c++)
+    {
+        bool inQ = false;
+        if (!IsWhitelistedDeadOrdinarySIBot(c, inQ)) continue;
+        if (!inQ)
+        {
+            KickClient(c, "Team 3 dead ordinary SI bot capacity reclaim");
+            newlyKicked++;
+        }
+        else
+        {
+            observedInQ++;
+        }
+        if (g_iKickWaitCount < sizeof(g_iKickWaitUids))
+        {
+            g_iKickWaitUids[g_iKickWaitCount++] = GetClientUserId(c);
+        }
+    }
+
+    if (g_iKickWaitCount == 0)
+    {
+        g_iFix1ReclaimNoEligible++;
+        return false;
+    }
+
+    g_bWaitingDeadBotKick = true;
+    g_fKickWaitStarted = GetEngineTime();
+    if (isFallback) g_iFix1ReclaimFallbackTriggers++; else g_iFix1ReclaimPreTriggers++;
+    g_iFix1ReclaimBotsKicked += newlyKicked;
+    g_iFix1ReclaimBotsObservedInQ += observedInQ;
+    return true;
+}
+
+int ClassifySpawnFailure(int retEntity, int reqClass)
+{
+    if (retEntity < 0) return DIAG_SFAIL_RET_NEG;
+    if (retEntity == 0) return DIAG_SFAIL_RET_ZERO;
+    if (retEntity > MaxClients) return DIAG_SFAIL_RET_OOB;
+    if (!IsClientInGame(retEntity)) return DIAG_SFAIL_NOT_INGAME;
+    if (GetClientTeam(retEntity) != 3) return DIAG_SFAIL_WRONG_TEAM;
+    if (!IsValidEntity(retEntity) || !HasEntProp(retEntity, Prop_Send, "m_zombieClass")
+        || GetEntProp(retEntity, Prop_Send, "m_zombieClass") != reqClass)
+    {
+        return DIAG_SFAIL_WRONG_CLASS;
+    }
+    return DIAG_SFAIL_WRONG_CLASS;
+}
+
+void EmitFix1Summary(const char[] tag)
+{
+    float avgWait = g_iFix1ReclaimCleared > 0 ? (g_fFix1ReclaimWaitMsSum / float(g_iFix1ReclaimCleared)) : 0.0;
+    Diag_WriteLine("[t12fix1-summary] tag=%s cfg=(reclaim=%d,tmo=%.2f,backoff=%.2f,maxfails=%d) reclaim=(pre=%d,fb=%d,kicked=%d,obs_q=%d,no_elig=%d,clr=%d,tmo=%d,wskip=%d,avg_ms=%.1f,max_ms=%.1f) retry=(cskip=%d,term=%d,ret_pts=%d,ret_exp=%d)",
+        tag, g_bReclaimDeadSIBots ? 1 : 0, g_fReclaimTimeout, g_fRetryBackoffSec, g_iSlotMaxFails,
+        g_iFix1ReclaimPreTriggers, g_iFix1ReclaimFallbackTriggers, g_iFix1ReclaimBotsKicked,
+        g_iFix1ReclaimBotsObservedInQ, g_iFix1ReclaimNoEligible, g_iFix1ReclaimCleared,
+        g_iFix1ReclaimTimeouts, g_iFix1ReclaimWaitSkips, avgWait, g_fFix1ReclaimWaitMsMax,
+        g_iFix1RetryCooldownSkips, g_iFix1RetrySlotTerminals, g_iFix1RetainedPoints, g_iFix1RetainedExpired);
+}
+
+public Action Cmd_Fix1Status(int client, int args)
+{
+    float avgWait = g_iFix1ReclaimCleared > 0 ? (g_fFix1ReclaimWaitMsSum / float(g_iFix1ReclaimCleared)) : 0.0;
+    ReplyToCommand(client, "[t12fix1] ver=%s reclaim=%d(tmo=%.2f) backoff=%.2f maxfails=%d waiting=%d wave_tmo=%d | pre=%d fb=%d kicked=%d obs_q=%d no_elig=%d clr=%d tmo=%d wskip=%d avg=%.1fms max=%.1fms | cskip=%d term=%d ret=%d ret_exp=%d",
+        VERSION, g_bReclaimDeadSIBots ? 1 : 0, g_fReclaimTimeout, g_fRetryBackoffSec, g_iSlotMaxFails,
+        g_bWaitingDeadBotKick ? 1 : 0, g_bWaveReclaimTimedOut ? 1 : 0,
+        g_iFix1ReclaimPreTriggers, g_iFix1ReclaimFallbackTriggers, g_iFix1ReclaimBotsKicked,
+        g_iFix1ReclaimBotsObservedInQ, g_iFix1ReclaimNoEligible, g_iFix1ReclaimCleared,
+        g_iFix1ReclaimTimeouts, g_iFix1ReclaimWaitSkips, avgWait, g_fFix1ReclaimWaitMsMax,
+        g_iFix1RetryCooldownSkips, g_iFix1RetrySlotTerminals, g_iFix1RetainedPoints, g_iFix1RetainedExpired);
+    return Plugin_Handled;
+}
+
+public Action Cmd_Fix1Dump(int client, int args)
+{
+    char tag[64] = "fix1_manual";
+    if (args >= 1) GetCmdArg(1, tag, sizeof(tag));
+    bool ok = Diag_EmitSessionReport(tag);
+    EmitFix1Summary(tag);
+    if (!ok)
+    {
+        ReplyToCommand(client, "[t12fix1] Wrote [t12fix1-summary] tag='%s', but Profiler diag dump failed (prof_avail=0).", tag);
+        return Plugin_Handled;
+    }
+    ReplyToCommand(client, "[t12fix1] Dumped full diag + [t12fix1-summary] tag='%s' to '%s'.", tag, g_sDiagLogFile[0] != '\0' ? g_sDiagLogFile : "SM log");
+    return Plugin_Handled;
+}
+
+public Action Cmd_Fix1Reset(int client, int args)
+{
+    ResetFix1Telemetry();
+    ReplyToCommand(client, "[t12fix1] Fix 1 telemetry counters reset.");
+    return Plugin_Handled;
+}
+
+// ====================================================================================================
 // >> CUTOFF & HULL CLEARANCE HELPERS
 // ====================================================================================================
 
@@ -764,11 +1044,12 @@ bool HasUnpreparedSlots()
 
 public Action MasterSpawnTimer(Handle timer)
 {
+    Diag_EntryBegin(DIAG_ENTRY_MASTER_TIMER);
     SyncMaxSpecialsCvar();
     // The fixed tick always wins over an unfinished rolling wave.
     ResolvePending();
     if (g_iWaveState != 0) FinishWave("master tick preempt");
-    if (!CanRunWave()) return Plugin_Continue;
+    if (!CanRunWave()) { Diag_EntryEnd(DIAG_ENTRY_MASTER_TIMER); return Plugin_Continue; }
     int spare = 0;
     for (int c = 1; c < SI_CLASS_SIZE; c++)
     {
@@ -779,8 +1060,10 @@ public Action MasterSpawnTimer(Handle timer)
     int deficit = g_iMaxSILimit - GetAllSpecialsTotal();
     g_iWaveTarget = deficit < spare ? deficit : spare;
     if (g_iWaveTarget > MaxClients) g_iWaveTarget = MaxClients;
-    if (g_iWaveTarget <= 0) return Plugin_Continue;
+    if (g_iWaveTarget <= 0) { Diag_EntryEnd(DIAG_ENTRY_MASTER_TIMER); return Plugin_Continue; }
 
+    Diag_ResetWaveBuckets();
+    ResetDeadBotKickWait();
     g_iWaveGeneration++;
     g_iWaveRemaining = g_iWaveTarget; // Fixed quota: kills never add slots mid-wave.
     g_iWaveAttempts = g_iScanPasses = g_iNavVisited = g_iWaveFailures = 0;
@@ -827,14 +1110,21 @@ public Action MasterSpawnTimer(Handle timer)
         g_bSlotBorrowed[slot] = false;
         g_bSlotOverlap[slot] = false;
         g_bPendingKilled[slot] = false;
+        g_iSlotCreateFails[slot] = 0;
+        g_fSlotRetryAfter[slot] = 0.0;
+        g_bSlotRetainedOnFail[slot] = false;
         int choices[SI_CLASS_SIZE], count;
         for (int c = 1; c < SI_CLASS_SIZE; c++)
             if (CountClass(c) + reserved[c] < g_iSpecialLimit[c]) choices[count++] = c;
         g_iPlanClass[slot] = count > 0 ? choices[GetRandomInt(0, count - 1)] : 0;
         reserved[g_iPlanClass[slot]]++;
     }
-    LogMessage("[test12-burst] wave=%d phase=planned planned=%d t0=%.3f prepare_deadline=%.3f total_deadline=%.3f",
-        g_iWaveGeneration, g_iWaveTarget, g_fWaveStarted, g_fWaveDeadline, g_fTotalDeadline);
+    if (!g_bDiagLowLog)
+    {
+        LogMessage("[test12-burst] wave=%d phase=planned planned=%d t0=%.3f prepare_deadline=%.3f total_deadline=%.3f",
+            g_iWaveGeneration, g_iWaveTarget, g_fWaveStarted, g_fWaveDeadline, g_fTotalDeadline);
+    }
+    Diag_EntryEnd(DIAG_ENTRY_MASTER_TIMER);
     return Plugin_Continue;
 }
 
@@ -879,29 +1169,35 @@ void FinishWave(const char[] reason)
             strcopy(g_sFailReason, sizeof(g_sFailReason), reason);
         }
 
-        LogMessage("[AdvSpawn] Wave %d: %s; spawned_ok=%d/%d (verified=%d killed_after_spawn=%d) create_failed=%d(calls=%d) deadline_unreleased=%d replenished=%d borrowed_points=%d shared_spawned=%d overlap_spawned=%d attempts=%d scans=%d nav=%d elapsed=%.3f peak_frame_ms=%.3f",
-            g_iWaveGeneration, reason, spawnedOk, g_iWaveTarget, g_iVerified, g_iKilledAfterSpawn,
-            createFailedSlots, g_iCreateFailCalls, unreleasedSlots, g_iReplenished, g_iBorrowedPoints, sharedSpawned, overlapSpawned,
-            g_iWaveAttempts, g_iScanPasses, g_iNavVisited, GetEngineTime() - g_fWaveStarted, g_fPeakFrame * 1000.0);
-        LogMessage("[AdvSpawn] sources nav_ok=%d engine_ok=%d engine_calls=%d engine_miss=%d native=%d nav_spawn=%d engine_spawn=%d first_native_s=%.3f spread_relaxed=%d reject flags=%d nav=%d near=%d range=%d flow=%d visible=%d hull=%d",
-            g_iAcceptedNav, g_iAcceptedEngine, g_iEngineCalls, g_iEngineMisses, g_iNativeCalls, g_iSpawnNav, g_iSpawnEngine,
-            g_fFirstNative, g_iSpreadRelaxed, g_iRejectFlags, g_iRejectNav, g_iRejectNear, g_iRejectRange, g_iRejectFlow, g_iRejectVisible, g_iRejectHull);
-        LogMessage("[AdvSpawn] phase_peak_ms scan=%.3f engine=%.3f native=%.3f spawn_group=%.3f",
-            g_fScanPeak * 1000.0, g_fEnginePeak * 1000.0, g_fNativePeak * 1000.0, g_fSpawnGroupPeak * 1000.0);
-        LogMessage("[test12] range %.0f->%.0f flow %.0f->%.0f expansions=%d phase=%s end=%s stage_nav=%d stage_engine=%d budgets_stage=%d/%d budgets_wave=%d/%d",
-            g_fWaveBaseRange, g_fEffectiveRange, g_fWaveBaseFlow, g_fEffectiveFlow, g_iExpansionSteps, g_sSearchPhase, reason,
-            g_iStageNavVisited, g_iStageEngineCalls, NAV_CALL_LIMIT, ENGINE_CALL_LIMIT, WAVE_NAV_CALL_LIMIT, WAVE_ENGINE_CALL_LIMIT);
-        LogMessage("[test12-burst] wave=%d phase=end planned=%d ready_at_switch=%d replenished=%d borrowed_points=%d shared_spawned=%d overlap_spawned=%d attempted=%d spawned_ok=%d verified=%d killed_after_spawn=%d create_failed=%d create_fail_calls=%d deadline_unreleased=%d first=%.3f last=%.3f release_span_ms=%.3f prepare_s=%.3f peak_native_ms=%.3f peak_burst_ms=%.3f overrun_ms=%.3f failreason=%s end=%s",
-            g_iWaveGeneration, g_iWaveTarget, g_iReadyAtSwitch, g_iReplenished, g_iBorrowedPoints, sharedSpawned, overlapSpawned, g_iNativeCalls,
-            spawnedOk, g_iVerified, g_iKilledAfterSpawn, createFailedSlots, g_iCreateFailCalls, unreleasedSlots,
-            g_fFirstNative, g_fLastNative,
-            g_fFirstNative < 0.0 ? 0.0 : (g_fLastNative - g_fFirstNative) * 1000.0,
-            g_fPrepareSeconds, g_fNativePeak * 1000.0, g_fBurstPeak * 1000.0,
-            g_fLastNative < 0.0 ? 0.0 : FloatMax(0.0, g_fWaveStarted + g_fLastNative - g_fTotalDeadline) * 1000.0,
-            g_sFailReason, reason);
+        Diag_CaptureWaveFinish(reason, spawnedOk, createFailedSlots, unreleasedSlots, sharedSpawned, overlapSpawned);
+
+        if (!g_bDiagLowLog)
+        {
+            LogMessage("[AdvSpawn] Wave %d: %s; spawned_ok=%d/%d (verified=%d killed_after_spawn=%d) create_failed=%d(calls=%d) deadline_unreleased=%d replenished=%d borrowed_points=%d shared_spawned=%d overlap_spawned=%d attempts=%d scans=%d nav=%d elapsed=%.3f peak_frame_ms=%.3f",
+                g_iWaveGeneration, reason, spawnedOk, g_iWaveTarget, g_iVerified, g_iKilledAfterSpawn,
+                createFailedSlots, g_iCreateFailCalls, unreleasedSlots, g_iReplenished, g_iBorrowedPoints, sharedSpawned, overlapSpawned,
+                g_iWaveAttempts, g_iScanPasses, g_iNavVisited, GetEngineTime() - g_fWaveStarted, g_fPeakFrame * 1000.0);
+            LogMessage("[AdvSpawn] sources nav_ok=%d engine_ok=%d engine_calls=%d engine_miss=%d native=%d nav_spawn=%d engine_spawn=%d first_native_s=%.3f spread_relaxed=%d reject flags=%d nav=%d near=%d range=%d flow=%d visible=%d hull=%d",
+                g_iAcceptedNav, g_iAcceptedEngine, g_iEngineCalls, g_iEngineMisses, g_iNativeCalls, g_iSpawnNav, g_iSpawnEngine,
+                g_fFirstNative, g_iSpreadRelaxed, g_iRejectFlags, g_iRejectNav, g_iRejectNear, g_iRejectRange, g_iRejectFlow, g_iRejectVisible, g_iRejectHull);
+            LogMessage("[AdvSpawn] phase_peak_ms scan=%.3f engine=%.3f native=%.3f spawn_group=%.3f",
+                g_fScanPeak * 1000.0, g_fEnginePeak * 1000.0, g_fNativePeak * 1000.0, g_fSpawnGroupPeak * 1000.0);
+            LogMessage("[test12] range %.0f->%.0f flow %.0f->%.0f expansions=%d phase=%s end=%s stage_nav=%d stage_engine=%d budgets_stage=%d/%d budgets_wave=%d/%d",
+                g_fWaveBaseRange, g_fEffectiveRange, g_fWaveBaseFlow, g_fEffectiveFlow, g_iExpansionSteps, g_sSearchPhase, reason,
+                g_iStageNavVisited, g_iStageEngineCalls, NAV_CALL_LIMIT, ENGINE_CALL_LIMIT, WAVE_NAV_CALL_LIMIT, WAVE_ENGINE_CALL_LIMIT);
+            LogMessage("[test12-burst] wave=%d phase=end planned=%d ready_at_switch=%d replenished=%d borrowed_points=%d shared_spawned=%d overlap_spawned=%d attempted=%d spawned_ok=%d verified=%d killed_after_spawn=%d create_failed=%d create_fail_calls=%d deadline_unreleased=%d first=%.3f last=%.3f release_span_ms=%.3f prepare_s=%.3f peak_native_ms=%.3f peak_burst_ms=%.3f overrun_ms=%.3f failreason=%s end=%s",
+                g_iWaveGeneration, g_iWaveTarget, g_iReadyAtSwitch, g_iReplenished, g_iBorrowedPoints, sharedSpawned, overlapSpawned, g_iNativeCalls,
+                spawnedOk, g_iVerified, g_iKilledAfterSpawn, createFailedSlots, g_iCreateFailCalls, unreleasedSlots,
+                g_fFirstNative, g_fLastNative,
+                g_fFirstNative < 0.0 ? 0.0 : (g_fLastNative - g_fFirstNative) * 1000.0,
+                g_fPrepareSeconds, g_fNativePeak * 1000.0, g_fBurstPeak * 1000.0,
+                g_fLastNative < 0.0 ? 0.0 : FloatMax(0.0, g_fWaveStarted + g_fLastNative - g_fTotalDeadline) * 1000.0,
+                g_sFailReason, reason);
+        }
     }
 
     for (int slot = 0; slot < MaxClients; slot++) CancelPending(slot);
+    ResetDeadBotKickWait();
     g_iWaveState = 0;
     g_bPrefetchActive = false;
     delete g_hSpawnCandidateList;
@@ -953,6 +1249,7 @@ bool CheckCandidateWithBounds(float pos[3], float flow, int zombieClass, float m
     if (flow < 0.0 || flow != flow || flow >= 1.0e30)
     {
         if (recordWaveStats) g_iRejectFlow++;
+        Diag_RecordCandidateOut(DIAG_OUT_FLOW_INVALID);
         return false;
     }
     for (int i = 0; i < g_iSurvivors; i++)
@@ -961,6 +1258,7 @@ bool CheckCandidateWithBounds(float pos[3], float flow, int zombieClass, float m
         if (dist < g_fMinSpawnDist)
         {
             if (recordWaveStats) g_iRejectNear++;
+            Diag_RecordCandidateOut(DIAG_OUT_NEAR);
             return false;
         }
         if (!g_bSurvivorIncap[i] && dist <= maxRange)
@@ -976,16 +1274,19 @@ bool CheckCandidateWithBounds(float pos[3], float flow, int zombieClass, float m
     if (!inRange)
     {
         if (recordWaveStats) g_iRejectRange++;
+        Diag_RecordCandidateOut(DIAG_OUT_RANGE);
         return false;
     }
     if (!inFlow)
     {
         if (recordWaveStats) g_iRejectFlow++;
+        Diag_RecordCandidateOut(DIAG_OUT_FLOW);
         return false;
     }
     if (!allowPlayerOverlap && !HasInfectedAndSlotClearance(pos, ignoreSlot))
     {
         if (recordWaveStats) g_iRejectHull++;
+        Diag_RecordCandidateOut(DIAG_OUT_CLEARANCE);
         return false;
     }
     for (int i = 0; i < g_iSurvivors; i++)
@@ -993,14 +1294,17 @@ bool CheckCandidateWithBounds(float pos[3], float flow, int zombieClass, float m
         if (IsPositionVisibleToClient(pos, i))
         {
             if (recordWaveStats) g_iRejectVisible++;
+            Diag_RecordCandidateOut(DIAG_OUT_VISIBLE);
             return false;
         }
     }
     if (!IsValidSpawnPosition(pos, zombieClass))
     {
         if (recordWaveStats) g_iRejectHull++;
+        Diag_RecordCandidateOut(DIAG_OUT_HULL);
         return false;
     }
+    Diag_RecordCandidateOut(DIAG_OUT_ACCEPTED);
     return true;
 }
 
@@ -1011,17 +1315,23 @@ bool CheckCandidate(float pos[3], float flow, int zombieClass, int ignoreSlot = 
 
 void PushCandidateToList(ArrayList list, SpawnCandidate candidate, int searchClass)
 {
+    Diag_LeafBegin(DIAG_LEAF_SCORE_DEDUP);
     candidate.zombieClass = searchClass;
     candidate.cachedAt = GetEngineTime();
     SpawnCandidate existing;
     for (int i = 0; i < list.Length; i++)
     {
         list.GetArray(i, existing);
-        if (GetVectorDistance(candidate.pos, existing.pos) < 48.0) return;
+        if (GetVectorDistance(candidate.pos, existing.pos) < 48.0)
+        {
+            Diag_LeafEnd(DIAG_LEAF_SCORE_DEDUP, 1);
+            return;
+        }
     }
     float angle = ArcTangent2(candidate.pos[1] - g_fSurvivorCenter[1], candidate.pos[0] - g_fSurvivorCenter[0]);
     candidate.group = RoundToFloor((angle + FLOAT_PI) / (2.0 * FLOAT_PI) * float(g_iNumGroups)) % g_iNumGroups;
     if (list.Length < MAX_CANDIDATES) list.PushArray(candidate);
+    Diag_LeafEnd(DIAG_LEAF_SCORE_DEDUP, 1);
 }
 
 void ScanNavSlice(float sliceDeadline)
@@ -1041,27 +1351,40 @@ void ScanNavSlice(float sliceDeadline)
         if (g_iWaveState != 0) FinishWave("NAV storage changed during search");
         return;
     }
+    int prevCtx = Diag_SetCtx(DIAG_CTX_WAVE_SCAN);
     bool finale = g_bFinalMap && L4D2_GetCurrentFinaleStage() > 0;
     for (int work = 0; work < NAV_PER_FRAME && g_iStageNavVisited < NAV_CALL_LIMIT && g_iNavVisited < WAVE_NAV_CALL_LIMIT; work++)
     {
         if (PastCutoff(sliceDeadline) || g_hSpawnCandidateList.Length >= MAX_CANDIDATES) break;
+        Diag_LeafBegin(DIAG_LEAF_NAV_META);
         NavArea area = g_pTheNavAreas.GetArea(g_iNavCursor);
         g_iNavCursor = (g_iNavCursor + 1) % g_iNavCount;
         g_iNavVisited++;
         g_iStageNavVisited++;
         if (g_iNavVisited % g_iNavCount == 0) g_iScanPasses++;
-        if (area.IsNull() || !IsValidFlags(area.SpawnAttributes, finale)) { g_iRejectFlags++; continue; }
+        bool flagsOk = (!area.IsNull() && IsValidFlags(area.SpawnAttributes, finale));
+        Diag_LeafEnd(DIAG_LEAF_NAV_META, 1);
+        if (!flagsOk) { g_iRejectFlags++; continue; }
         if (PastCutoff(sliceDeadline)) break;
         SpawnCandidate candidate;
+        Diag_LeafBegin(DIAG_LEAF_NAV_SDK);
         area.GetSpawnPos(candidate.pos);
         candidate.area = area;
         candidate.flow = area.GetFlow();
+        float spotMs = Diag_LeafEnd(DIAG_LEAF_NAV_SDK, 1);
         candidate.source = 0;
-        if (PastCutoff(sliceDeadline)) break;
-        if (!CheckCandidate(candidate.pos, candidate.flow, 0)) continue;
+        if (PastCutoff(sliceDeadline))
+        {
+            Diag_RecordSpotOutcome(spotMs, DIAG_OUT_CUTOFF_SKIP);
+            break;
+        }
+        bool candOk = CheckCandidate(candidate.pos, candidate.flow, 0);
+        Diag_RecordSpotOutcome(spotMs, g_iDiagLastOut);
+        if (!candOk) continue;
         g_iAcceptedNav++;
         PushCandidateToList(g_hSpawnCandidateList, candidate, g_iSearchClass);
     }
+    Diag_SetCtx(prevCtx);
     float cost = GetEngineTime() - scanStart;
     if (cost > g_fScanPeak) g_fScanPeak = cost;
 }
@@ -1072,23 +1395,32 @@ void SearchEnginePoint(int zombieClass, float sliceDeadline)
     if (g_iStageEngineCalls >= ENGINE_CALL_LIMIT || g_iEngineCalls >= WAVE_ENGINE_CALL_LIMIT || g_iSurvivors == 0) return;
     if (GetFeatureStatus(FeatureType_Native, "L4D_GetRandomPZSpawnPosition") != FeatureStatus_Available
         || GetFeatureStatus(FeatureType_Native, "L4D_GetNearestNavArea") != FeatureStatus_Available) return;
+    int prevCtx = Diag_SetCtx(DIAG_CTX_WAVE_ENGINE);
     int index = g_iEngineSurvivor++ % g_iSurvivors;
     SpawnCandidate candidate;
     g_iEngineCalls++;
     g_iStageEngineCalls++;
-    if (!L4D_GetRandomPZSpawnPosition(g_iSurvivorClient[index], zombieClass, 2, candidate.pos)) { g_iEngineMisses++; return; }
-    if (PastCutoff(sliceDeadline)) return;
+    Diag_LeafBegin(DIAG_LEAF_ENGINE_NAV);
+    bool gotPos = L4D_GetRandomPZSpawnPosition(g_iSurvivorClient[index], zombieClass, 2, candidate.pos);
+    Diag_LeafEnd(DIAG_LEAF_ENGINE_NAV, 1);
+    if (!gotPos) { g_iEngineMisses++; Diag_SetCtx(prevCtx); return; }
+    if (PastCutoff(sliceDeadline)) { Diag_SetCtx(prevCtx); return; }
+    Diag_LeafBegin(DIAG_LEAF_ENGINE_NAV);
     NavArea area = view_as<NavArea>(L4D_GetNearestNavArea(candidate.pos, NEAREST_NAV_DIST, false, false, false, 3));
-    if (area.IsNull()) { g_iRejectNav++; return; }
-    if (!IsValidFlags(area.SpawnAttributes, g_bFinalMap && L4D2_GetCurrentFinaleStage() > 0))
-    { g_iRejectFlags++; return; }
+    Diag_LeafEnd(DIAG_LEAF_ENGINE_NAV, 1);
+    if (area.IsNull()) { g_iRejectNav++; Diag_SetCtx(prevCtx); return; }
+    Diag_LeafBegin(DIAG_LEAF_NAV_META);
+    bool flagsOk = IsValidFlags(area.SpawnAttributes, g_bFinalMap && L4D2_GetCurrentFinaleStage() > 0);
+    if (flagsOk) candidate.flow = area.GetFlow();
+    Diag_LeafEnd(DIAG_LEAF_NAV_META, 1);
+    if (!flagsOk) { g_iRejectFlags++; Diag_SetCtx(prevCtx); return; }
     candidate.area = area;
-    candidate.flow = area.GetFlow();
     candidate.source = 1;
-    if (PastCutoff(sliceDeadline)) return;
-    if (!CheckCandidate(candidate.pos, candidate.flow, zombieClass)) return;
+    if (PastCutoff(sliceDeadline)) { Diag_SetCtx(prevCtx); return; }
+    if (!CheckCandidate(candidate.pos, candidate.flow, zombieClass)) { Diag_SetCtx(prevCtx); return; }
     g_iAcceptedEngine++;
     PushCandidateToList(g_hSpawnCandidateList, candidate, zombieClass);
+    Diag_SetCtx(prevCtx);
 }
 
 // ====================================================================================================
@@ -1106,24 +1438,37 @@ void PrefetchScanNav(float sliceDeadline)
         g_iPrefetchNavCount = liveCount;
         g_iPrefetchNavCursor = GetRandomInt(0, liveCount - 1);
     }
+    int prevCtx = Diag_SetCtx(DIAG_CTX_PREFETCH_SCAN);
     bool finale = g_bFinalMap && L4D2_GetCurrentFinaleStage() > 0;
     for (int work = 0; work < NAV_PER_FRAME && g_iPrefetchWindowNav < PREFETCH_WINDOW_NAV; work++)
     {
         if (GetEngineTime() >= sliceDeadline || g_hPrefetch.Length >= MAX_CANDIDATES) break;
+        Diag_LeafBegin(DIAG_LEAF_NAV_META);
         NavArea area = g_pTheNavAreas.GetArea(g_iPrefetchNavCursor);
         g_iPrefetchNavCursor = (g_iPrefetchNavCursor + 1) % g_iPrefetchNavCount;
         g_iPrefetchWindowNav++;
-        if (area.IsNull() || !IsValidFlags(area.SpawnAttributes, finale)) continue;
+        bool flagsOk = (!area.IsNull() && IsValidFlags(area.SpawnAttributes, finale));
+        Diag_LeafEnd(DIAG_LEAF_NAV_META, 1);
+        if (!flagsOk) continue;
         if (GetEngineTime() >= sliceDeadline) break;
         SpawnCandidate candidate;
+        Diag_LeafBegin(DIAG_LEAF_NAV_SDK);
         area.GetSpawnPos(candidate.pos);
         candidate.area = area;
         candidate.flow = area.GetFlow();
+        float spotMs = Diag_LeafEnd(DIAG_LEAF_NAV_SDK, 1);
         candidate.source = 0;
-        if (GetEngineTime() >= sliceDeadline) break;
-        if (!CheckCandidateWithBounds(candidate.pos, candidate.flow, 0, g_fPrefetchRange, g_fPrefetchFlow, false)) continue;
+        if (GetEngineTime() >= sliceDeadline)
+        {
+            Diag_RecordSpotOutcome(spotMs, DIAG_OUT_CUTOFF_SKIP);
+            break;
+        }
+        bool candOk = CheckCandidateWithBounds(candidate.pos, candidate.flow, 0, g_fPrefetchRange, g_fPrefetchFlow, false);
+        Diag_RecordSpotOutcome(spotMs, g_iDiagLastOut);
+        if (!candOk) continue;
         PushCandidateToList(g_hPrefetch, candidate, 0);
     }
+    Diag_SetCtx(prevCtx);
 }
 
 void PrefetchSearchEngine(int zombieClass, float sliceDeadline)
@@ -1132,20 +1477,30 @@ void PrefetchSearchEngine(int zombieClass, float sliceDeadline)
     if (g_iPrefetchWindowEngine >= PREFETCH_WINDOW_ENGINE || g_iSurvivors == 0) return;
     if (GetFeatureStatus(FeatureType_Native, "L4D_GetRandomPZSpawnPosition") != FeatureStatus_Available
         || GetFeatureStatus(FeatureType_Native, "L4D_GetNearestNavArea") != FeatureStatus_Available) return;
+    int prevCtx = Diag_SetCtx(DIAG_CTX_PREFETCH_ENGINE);
     int index = g_iPrefetchEngineSurvivor++ % g_iSurvivors;
     SpawnCandidate candidate;
     g_iPrefetchWindowEngine++;
-    if (!L4D_GetRandomPZSpawnPosition(g_iSurvivorClient[index], zombieClass, 2, candidate.pos)) return;
-    if (GetEngineTime() >= sliceDeadline) return;
+    Diag_LeafBegin(DIAG_LEAF_ENGINE_NAV);
+    bool gotPos = L4D_GetRandomPZSpawnPosition(g_iSurvivorClient[index], zombieClass, 2, candidate.pos);
+    Diag_LeafEnd(DIAG_LEAF_ENGINE_NAV, 1);
+    if (!gotPos) { Diag_SetCtx(prevCtx); return; }
+    if (GetEngineTime() >= sliceDeadline) { Diag_SetCtx(prevCtx); return; }
+    Diag_LeafBegin(DIAG_LEAF_ENGINE_NAV);
     NavArea area = view_as<NavArea>(L4D_GetNearestNavArea(candidate.pos, NEAREST_NAV_DIST, false, false, false, 3));
-    if (area.IsNull()) return;
-    if (!IsValidFlags(area.SpawnAttributes, g_bFinalMap && L4D2_GetCurrentFinaleStage() > 0)) return;
+    Diag_LeafEnd(DIAG_LEAF_ENGINE_NAV, 1);
+    if (area.IsNull()) { Diag_SetCtx(prevCtx); return; }
+    Diag_LeafBegin(DIAG_LEAF_NAV_META);
+    bool flagsOk = IsValidFlags(area.SpawnAttributes, g_bFinalMap && L4D2_GetCurrentFinaleStage() > 0);
+    if (flagsOk) candidate.flow = area.GetFlow();
+    Diag_LeafEnd(DIAG_LEAF_NAV_META, 1);
+    if (!flagsOk) { Diag_SetCtx(prevCtx); return; }
     candidate.area = area;
-    candidate.flow = area.GetFlow();
     candidate.source = 1;
-    if (GetEngineTime() >= sliceDeadline) return;
-    if (!CheckCandidateWithBounds(candidate.pos, candidate.flow, zombieClass, g_fPrefetchRange, g_fPrefetchFlow, false)) return;
+    if (GetEngineTime() >= sliceDeadline) { Diag_SetCtx(prevCtx); return; }
+    if (!CheckCandidateWithBounds(candidate.pos, candidate.flow, zombieClass, g_fPrefetchRange, g_fPrefetchFlow, false)) { Diag_SetCtx(prevCtx); return; }
     PushCandidateToList(g_hPrefetch, candidate, zombieClass);
+    Diag_SetCtx(prevCtx);
 }
 
 void MaybeExpandPrefetch(float now)
@@ -1253,13 +1608,17 @@ void PrefetchFrame()
 
 public void OnGameFrame()
 {
+    Diag_FrameBegin(g_iWaveState != 0);
     float start = GetEngineTime();
     g_fFrameStarted = start;
+    Diag_EntryBegin(DIAG_ENTRY_OWNED_PROTECT);
     ObserveOwnedProtection();
+    Diag_EntryEnd(DIAG_ENTRY_OWNED_PROTECT);
     WaveFrame();
     float elapsed = GetEngineTime() - start;
     if (g_iWaveState != 0 && elapsed > g_fPeakFrame) g_fPeakFrame = elapsed;
     g_fFrameStarted = 0.0;
+    Diag_FrameEnd(g_iWaveState != 0);
 }
 
 bool FreshPoint(SpawnCandidate point, int zombieClass, int ignoreSlot = -1, bool allowPlayerOverlap = false)
@@ -1267,11 +1626,25 @@ bool FreshPoint(SpawnCandidate point, int zombieClass, int ignoreSlot = -1, bool
     NavArea area = point.area;
     if (area.IsNull() && GetFeatureStatus(FeatureType_Native, "L4D_GetNearestNavArea") == FeatureStatus_Available)
     {
+        Diag_LeafBegin(DIAG_LEAF_ENGINE_NAV);
         area = view_as<NavArea>(L4D_GetNearestNavArea(point.pos, NEAREST_NAV_DIST, false, false, false, 3));
+        Diag_LeafEnd(DIAG_LEAF_ENGINE_NAV, 1);
     }
-    if (area.IsNull()) return false;
-    if (!IsValidFlags(area.SpawnAttributes, g_bFinalMap && L4D2_GetCurrentFinaleStage() > 0)) return false;
-    return CheckCandidate(point.pos, area.GetFlow(), zombieClass, ignoreSlot, allowPlayerOverlap);
+    if (area.IsNull())
+    {
+        g_iDiagLastOut = DIAG_OUT_PRECHECK_NAV;
+        return false;
+    }
+    Diag_LeafBegin(DIAG_LEAF_NAV_META);
+    bool flagsOk = IsValidFlags(area.SpawnAttributes, g_bFinalMap && L4D2_GetCurrentFinaleStage() > 0);
+    float flow = flagsOk ? area.GetFlow() : -1.0;
+    Diag_LeafEnd(DIAG_LEAF_NAV_META, 1);
+    if (!flagsOk)
+    {
+        g_iDiagLastOut = DIAG_OUT_PRECHECK_NAV;
+        return false;
+    }
+    return CheckCandidate(point.pos, flow, zombieClass, ignoreSlot, allowPlayerOverlap);
 }
 
 int Occupied(int zombieClass = 0)
@@ -1365,13 +1738,19 @@ bool SelectPointForSlot(int slot, int zombieClass, float frameDeadline, int &val
     float now = GetEngineTime();
     if (g_hPrefetch != null)
     {
+        Diag_LeafBegin(DIAG_LEAF_SCORE_DEDUP);
         for (int i = g_hPrefetch.Length - 1; i >= 0 && g_hSpawnCandidateList.Length < MAX_CANDIDATES; i--)
         {
-            if ((i & 7) == 0 && PastCutoff(frameDeadline)) return false;
+            if ((i & 7) == 0 && PastCutoff(frameDeadline))
+            {
+                Diag_LeafEnd(DIAG_LEAF_SCORE_DEDUP, 0);
+                return false;
+            }
             g_hPrefetch.GetArray(i, point);
             g_hPrefetch.Erase(i);
             if (now - point.cachedAt <= 3.0) g_hSpawnCandidateList.PushArray(point);
         }
+        Diag_LeafEnd(DIAG_LEAF_SCORE_DEDUP, 0);
     }
 
     while (g_hSpawnCandidateList != null && g_hSpawnCandidateList.Length > 0)
@@ -1385,9 +1764,14 @@ bool SelectPointForSlot(int slot, int zombieClass, float frameDeadline, int &val
         float bestDistance = -1.0;
         SpawnCandidate chosen;
         float checkTime = GetEngineTime();
+        Diag_LeafBegin(DIAG_LEAF_SCORE_DEDUP);
         for (int i = g_hSpawnCandidateList.Length - 1; i >= 0; i--)
         {
-            if ((i & 7) == 0 && PastCutoff(frameDeadline)) return false;
+            if ((i & 7) == 0 && PastCutoff(frameDeadline))
+            {
+                Diag_LeafEnd(DIAG_LEAF_SCORE_DEDUP, 0);
+                return false;
+            }
             g_hSpawnCandidateList.GetArray(i, point);
             if (checkTime - point.cachedAt > 3.0)
             {
@@ -1414,6 +1798,7 @@ bool SelectPointForSlot(int slot, int zombieClass, float frameDeadline, int &val
                 chosen = point;
             }
         }
+        Diag_LeafEnd(DIAG_LEAF_SCORE_DEDUP, 1);
 
         if (best < 0)
         {
@@ -1429,7 +1814,10 @@ bool SelectPointForSlot(int slot, int zombieClass, float frameDeadline, int &val
         g_hSpawnCandidateList.GetArray(best, point);
         g_hSpawnCandidateList.Erase(best);
         validationsUsed++;
-        if (!FreshPoint(point, zombieClass, slot, false))
+        int prevCtx = Diag_SetCtx(g_iWaveState == 2 ? DIAG_CTX_FRESH_RELEASE : DIAG_CTX_FRESH_PREPARE);
+        bool freshOk = FreshPoint(point, zombieClass, slot, false);
+        Diag_SetCtx(prevCtx);
+        if (!freshOk)
         {
             continue;
         }
@@ -1442,6 +1830,7 @@ bool SelectPointForSlot(int slot, int zombieClass, float frameDeadline, int &val
         g_bSlotHasPoint[slot] = true;
         g_bSlotBorrowed[slot] = false;
         g_bSlotOverlap[slot] = false;
+        g_bSlotRetainedOnFail[slot] = false;
         return true;
     }
 
@@ -1456,16 +1845,18 @@ bool SnapOffsetToGround(float pos[3])
     start[2] = pos[2] + 28.0;
     end[2]   = pos[2] - 48.0;
 
+    Diag_LeafBegin(DIAG_LEAF_HULL_TRACE);
     Handle trace = TR_TraceRayFilterEx(start, end, MASK_PLAYERSOLID_BRUSHONLY, RayType_EndPoint, TraceFilter_IgnorePlayers);
-    if (!TR_DidHit(trace) || TR_StartSolid(trace))
+    bool hit = (TR_DidHit(trace) && !TR_StartSolid(trace));
+    if (hit)
     {
-        delete trace;
-        return false;
+        TR_GetEndPosition(pos, trace);
+        pos[2] += 1.0;
     }
-    TR_GetEndPosition(pos, trace);
-    pos[2] += 1.0;
     delete trace;
-    return true;
+    Diag_LeafEnd(DIAG_LEAF_HULL_TRACE, 1);
+    Diag_RecordHullTraces(1);
+    return hit;
 }
 
 /**
@@ -1478,25 +1869,41 @@ bool SnapOffsetToGround(float pos[3])
 bool TryFindOffsetNearDonor(int slot, int donorSlot, int zombieClass, float frameDeadline, int &validationsUsed, bool &usedOverlap)
 {
     usedOverlap = false;
+    int prevCtx = Diag_SetCtx(DIAG_CTX_BORROW);
 
     // 1. Try fresh random spots on the donor's own NavArea (non-overlapping >= HULL_CLEAR_XY/Z).
     if (!g_Plan[donorSlot].area.IsNull())
     {
         for (int sample = 0; sample < 2; sample++)
         {
-            if (validationsUsed >= MAX_VALIDATIONS_PER_FRAME || PastCutoff(frameDeadline)) return false;
+            if (validationsUsed >= MAX_VALIDATIONS_PER_FRAME || PastCutoff(frameDeadline)) { Diag_SetCtx(prevCtx); return false; }
             SpawnCandidate navCand;
+            Diag_LeafBegin(DIAG_LEAF_NAV_SDK);
             g_Plan[donorSlot].area.GetSpawnPos(navCand.pos);
-            if (!HasInfectedAndSlotClearance(navCand.pos, slot)) continue;
+            float spotMs = Diag_LeafEnd(DIAG_LEAF_NAV_SDK, 1);
+            if (!HasInfectedAndSlotClearance(navCand.pos, slot))
+            {
+                Diag_RecordSpotOutcome(spotMs, DIAG_OUT_BORROW_CLEAR);
+                continue;
+            }
             navCand.area = g_Plan[donorSlot].area;
             navCand.flow = g_Plan[donorSlot].flow;
             navCand.source = g_Plan[donorSlot].source;
 
-            if (validationsUsed >= MAX_VALIDATIONS_PER_FRAME || PastCutoff(frameDeadline)) return false;
+            if (validationsUsed >= MAX_VALIDATIONS_PER_FRAME || PastCutoff(frameDeadline))
+            {
+                Diag_RecordSpotOutcome(spotMs, DIAG_OUT_CUTOFF_SKIP);
+                Diag_SetCtx(prevCtx);
+                return false;
+            }
             validationsUsed++;
-            if (FreshPoint(navCand, zombieClass, slot, false))
+            g_iDiagLastOut = DIAG_OUT_PRECHECK_NAV;
+            bool freshOk = FreshPoint(navCand, zombieClass, slot, false);
+            Diag_RecordSpotOutcome(spotMs, g_iDiagLastOut);
+            if (freshOk)
             {
                 g_Plan[slot] = navCand;
+                Diag_SetCtx(prevCtx);
                 return true;
             }
         }
@@ -1516,7 +1923,7 @@ bool TryFindOffsetNearDonor(int slot, int donorSlot, int zombieClass, float fram
         {
             for (int d = 0; d < 8; d++)
             {
-                if (validationsUsed >= MAX_VALIDATIONS_PER_FRAME || PastCutoff(frameDeadline)) return false;
+                if (validationsUsed >= MAX_VALIDATIONS_PER_FRAME || PastCutoff(frameDeadline)) { Diag_SetCtx(prevCtx); return false; }
                 int dirIdx = (startDir + d) & 7;
                 float probePos[3];
                 probePos[0] = g_Plan[donorSlot].pos[0] + dirs[dirIdx][0] * radii[r];
@@ -1536,12 +1943,14 @@ bool TryFindOffsetNearDonor(int slot, int donorSlot, int zombieClass, float fram
                 }
                 if (nearSurv) continue;
 
-                if (PastCutoff(frameDeadline)) return false;
+                if (PastCutoff(frameDeadline)) { Diag_SetCtx(prevCtx); return false; }
                 if (!SnapOffsetToGround(probePos)) continue;
                 if (!HasInfectedAndSlotClearance(probePos, slot)) continue;
 
-                if (PastCutoff(frameDeadline)) return false;
+                if (PastCutoff(frameDeadline)) { Diag_SetCtx(prevCtx); return false; }
+                Diag_LeafBegin(DIAG_LEAF_ENGINE_NAV);
                 NavArea nearArea = view_as<NavArea>(L4D_GetNearestNavArea(probePos, BORROW_NAV_DIST, false, false, false, 3));
+                Diag_LeafEnd(DIAG_LEAF_ENGINE_NAV, 1);
                 if (nearArea.IsNull()) continue;
 
                 SpawnCandidate ringCand;
@@ -1550,11 +1959,12 @@ bool TryFindOffsetNearDonor(int slot, int donorSlot, int zombieClass, float fram
                 ringCand.flow = nearArea.GetFlow();
                 ringCand.source = g_Plan[donorSlot].source;
 
-                if (validationsUsed >= MAX_VALIDATIONS_PER_FRAME || PastCutoff(frameDeadline)) return false;
+                if (validationsUsed >= MAX_VALIDATIONS_PER_FRAME || PastCutoff(frameDeadline)) { Diag_SetCtx(prevCtx); return false; }
                 validationsUsed++;
                 if (FreshPoint(ringCand, zombieClass, slot, false))
                 {
                     g_Plan[slot] = ringCand;
+                    Diag_SetCtx(prevCtx);
                     return true;
                 }
             }
@@ -1564,16 +1974,18 @@ bool TryFindOffsetNearDonor(int slot, int donorSlot, int zombieClass, float fram
     // 3. Exact overlap is ONLY used when explicitly opted in via CVar as a gameplay tradeoff.
     if (g_bAllowOverlapFallback)
     {
-        if (validationsUsed >= MAX_VALIDATIONS_PER_FRAME || PastCutoff(frameDeadline)) return false;
+        if (validationsUsed >= MAX_VALIDATIONS_PER_FRAME || PastCutoff(frameDeadline)) { Diag_SetCtx(prevCtx); return false; }
         validationsUsed++;
         if (FreshPoint(g_Plan[donorSlot], zombieClass, slot, true))
         {
             g_Plan[slot] = g_Plan[donorSlot];
             usedOverlap = true;
+            Diag_SetCtx(prevCtx);
             return true;
         }
     }
 
+    Diag_SetCtx(prevCtx);
     return false;
 }
 
@@ -1588,9 +2000,14 @@ bool TryBorrowPreparedPoint(int slot, int zombieClass, float frameDeadline, int 
         bool bestDiffClass = false;
         float bestZ = -1.0e30;
 
+        Diag_LeafBegin(DIAG_LEAF_SCORE_DEDUP);
         for (int j = 0; j < g_iWaveTarget; j++)
         {
-            if ((++iter & 7) == 0 && PastCutoff(frameDeadline)) return false;
+            if ((++iter & 7) == 0 && PastCutoff(frameDeadline))
+            {
+                Diag_LeafEnd(DIAG_LEAF_SCORE_DEDUP, 0);
+                return false;
+            }
             if (j == slot || tried[j] || !g_bSlotHasPoint[j]) continue;
 
             bool duplicateTried = false;
@@ -1638,6 +2055,7 @@ bool TryBorrowPreparedPoint(int slot, int zombieClass, float frameDeadline, int 
                 bestZ = z;
             }
         }
+        Diag_LeafEnd(DIAG_LEAF_SCORE_DEDUP, 1);
 
         if (bestJ < 0)
         {
@@ -1660,6 +2078,7 @@ bool TryBorrowPreparedPoint(int slot, int zombieClass, float frameDeadline, int 
         g_bSlotHasPoint[slot] = true;
         g_bSlotBorrowed[slot] = true;
         g_bSlotOverlap[slot] = usedOverlap;
+        g_bSlotRetainedOnFail[slot] = false;
         g_iBorrowedPoints++;
         g_iSpreadRelaxed++;
         return true;
@@ -1681,32 +2100,40 @@ void StartReleasePhase(float now)
     {
         g_fReleaseDeadline = g_fTotalDeadline;
     }
-    LogMessage("[test12-burst] wave=%d phase=ready planned=%d ready=%d prepare_s=%.3f release_deadline=%.3f total_deadline=%.3f",
-        g_iWaveGeneration, g_iWaveTarget, g_iReadyAtSwitch, g_fPrepareSeconds, g_fReleaseDeadline, g_fTotalDeadline);
+    if (!g_bDiagLowLog)
+    {
+        LogMessage("[test12-burst] wave=%d phase=ready planned=%d ready=%d prepare_s=%.3f release_deadline=%.3f total_deadline=%.3f",
+            g_iWaveGeneration, g_iWaveTarget, g_iReadyAtSwitch, g_fPrepareSeconds, g_fReleaseDeadline, g_fTotalDeadline);
+    }
 }
 
 /**
  * @brief Executes L4D2_SpawnSpecial for a slot whose final zombieClass was ALREADY validated by FreshPoint this frame.
  * NEVER switches zombieClass internally, and performs a final initiation-cutoff check immediately before L4D2_SpawnSpecial.
  */
-bool TrySpawnValidatedSlot(int slot, int zombieClass, float frameDeadline, int &calls)
+bool TrySpawnValidatedSlot(int slot, int zombieClass, float frameDeadline, int &calls, int &tryResult)
 {
+    tryResult = SPAWN_TRY_SLOT_FAIL;
+
     if (!CanSpawnSlotNow(zombieClass))
     {
         g_iSlotState[slot] = SLOT_UNPREPARED;
         g_bSlotHasPoint[slot] = false;
+        g_bSlotRetainedOnFail[slot] = false;
         strcopy(g_sFailReason, sizeof(g_sFailReason), "live class capacity changed");
         return false;
     }
 
     if (GetClientCount(false) >= MaxClients)
     {
+        tryResult = SPAWN_TRY_GLOBAL_PAUSE;
         if (TryQueueDeadBotKick())
         {
             strcopy(g_sFailReason, sizeof(g_sFailReason), "waiting queued bot kick");
             return false;
         }
         g_iCreateFailCalls++;
+        Diag_SpawnProbePreSrvFull();
         if (!g_bSlotCreateFailed[slot])
         {
             g_bSlotCreateFailed[slot] = true;
@@ -1716,9 +2143,44 @@ bool TrySpawnValidatedSlot(int slot, int zombieClass, float frameDeadline, int &
         return false;
     }
 
-    // Final tight cutoff gate immediately prior to synchronous L4D2_SpawnSpecial initiation.
+    // Initiation cutoff check before capacity reconciliation
     if (PastCutoff(frameDeadline))
     {
+        tryResult = SPAWN_TRY_GLOBAL_PAUSE;
+        strcopy(g_sFailReason, sizeof(g_sFailReason), "cutoff reached before native");
+        return false;
+    }
+
+    // Duty 1 (A=1A, B=B1): Active pre-spawn Team 3 dead ordinary SI bot reconciliation.
+    // Only runs when a valid, in-budget spawn is about to execute; never runs when reclaim_dead_si_bots == 0.
+    if (TryReconcileTeam3Capacity(false))
+    {
+        tryResult = SPAWN_TRY_GLOBAL_PAUSE;
+        strcopy(g_sFailReason, sizeof(g_sFailReason), "waiting dead ordinary SI bot disconnect");
+        return false;
+    }
+
+    // Re-check cutoff after Team 3 scan/reconciliation before starting diagnostic probe
+    if (g_bReclaimDeadSIBots && PastCutoff(frameDeadline))
+    {
+        tryResult = SPAWN_TRY_GLOBAL_PAUSE;
+        strcopy(g_sFailReason, sizeof(g_sFailReason), "cutoff reached before native");
+        return false;
+    }
+
+    Diag_SpawnProbeBegin(slot, zombieClass);
+
+    // Final tight cutoff gate immediately prior to synchronous L4D2_SpawnSpecial initiation.
+    // If expired during diagnostic capacity snapshot, cleanly revert unexecuted probe without fake records.
+    if (PastCutoff(frameDeadline))
+    {
+        if (g_bDiagEnabled)
+        {
+            g_bDiagInOwnSpawn = false;
+            if (g_iDiagSpawnSeq > 0) g_iDiagSpawnSeq--;
+            if (slot >= 0 && slot <= MaxClients && g_iDiagSlotTry[slot] > 0) g_iDiagSlotTry[slot]--;
+        }
+        tryResult = SPAWN_TRY_GLOBAL_PAUSE;
         strcopy(g_sFailReason, sizeof(g_sFailReason), "cutoff reached before native");
         return false;
     }
@@ -1730,7 +2192,9 @@ bool TrySpawnValidatedSlot(int slot, int zombieClass, float frameDeadline, int &
     if (g_Plan[slot].source == 0) g_iSpawnNav++; else g_iSpawnEngine++;
 
     g_bCanSpawn = true;
+    Diag_LeafBegin(DIAG_LEAF_SPAWN_NATIVE);
     int entity = L4D2_SpawnSpecial(zombieClass, g_Plan[slot].pos, NULL_VECTOR);
+    Diag_LeafEnd(DIAG_LEAF_SPAWN_NATIVE, 1);
     g_bCanSpawn = false;
 
     float cost = GetEngineTime() - nativeStart;
@@ -1740,7 +2204,9 @@ bool TrySpawnValidatedSlot(int slot, int zombieClass, float frameDeadline, int &
     if (entity > 0 && entity <= MaxClients && IsClientInGame(entity)
         && GetClientTeam(entity) == 3 && GetEntProp(entity, Prop_Send, "m_zombieClass") == zombieClass)
     {
+        Diag_SpawnProbeEnd(slot, zombieClass, entity, true, false);
         RecordActiveInfectedBounds(entity);
+        Diag_RecordActualSpawn(slot, entity, g_Plan[slot].pos);
         g_iPendingUserId[slot] = GetClientUserId(entity);
         g_iPendingRef[slot] = EntIndexToEntRef(entity);
         g_iPendingClass[slot] = zombieClass;
@@ -1749,10 +2215,15 @@ bool TrySpawnValidatedSlot(int slot, int zombieClass, float frameDeadline, int &
         g_fValidateAt[slot] = GetEngineTime() + 0.2;
         g_iSlotState[slot] = SLOT_PENDING;
         g_iWaveRemaining--;
+        tryResult = SPAWN_TRY_OK;
         return true;
     }
 
-    if (entity > 0 && entity <= MaxClients && IsClientInGame(entity) && GetClientTeam(entity) == 3 && IsPlayerAlive(entity))
+    int failCat = ClassifySpawnFailure(entity, zombieClass);
+    bool willSuicide = (entity > 0 && entity <= MaxClients && IsClientInGame(entity) && GetClientTeam(entity) == 3 && IsPlayerAlive(entity));
+    Diag_SpawnProbeEnd(slot, zombieClass, entity, false, willSuicide);
+
+    if (willSuicide)
     {
         g_bCancellingPending = true;
         ForcePlayerSuicide(entity);
@@ -1765,25 +2236,87 @@ bool TrySpawnValidatedSlot(int slot, int zombieClass, float frameDeadline, int &
         g_bSlotCreateFailed[slot] = true;
         g_iWaveFailures++;
     }
-    g_iSlotState[slot] = SLOT_UNPREPARED;
-    g_bSlotHasPoint[slot] = false;
-    g_bSlotBorrowed[slot] = false;
-    g_bSlotOverlap[slot] = false;
+
+    // Duty 1 fallback: if wrong_team still occurred (e.g. boundary threshold), attempt dead ordinary SI bot reclaim.
+    if (failCat == DIAG_SFAIL_WRONG_TEAM && TryReconcileTeam3Capacity(true))
+    {
+        tryResult = SPAWN_TRY_GLOBAL_PAUSE;
+    }
+
+    // Rollback equivalence: when BOTH retry_backoff_sec==0 and slot_max_fails==0, execute exact original failure path.
+    if (!IsRetryControlActive())
+    {
+        g_iSlotState[slot] = SLOT_UNPREPARED;
+        g_bSlotHasPoint[slot] = false;
+        g_bSlotBorrowed[slot] = false;
+        g_bSlotOverlap[slot] = false;
+        g_bSlotRetainedOnFail[slot] = false;
+        strcopy(g_sFailReason, sizeof(g_sFailReason), "native return failed");
+        return false;
+    }
+
+    // Duty 2 (C + D): Independent per-slot failure cap, backoff schedule, and conditional point retention.
+    g_iSlotCreateFails[slot]++;
+    if (g_iSlotMaxFails > 0 && g_iSlotCreateFails[slot] >= g_iSlotMaxFails)
+    {
+        g_iSlotState[slot] = SLOT_CREATE_FAILED;
+        g_bSlotHasPoint[slot] = false;
+        g_bSlotBorrowed[slot] = false;
+        g_bSlotOverlap[slot] = false;
+        g_bSlotRetainedOnFail[slot] = false;
+        g_fSlotRetryAfter[slot] = 0.0;
+        if (g_iWaveRemaining > 0) g_iWaveRemaining--;
+        g_iFix1RetrySlotTerminals++;
+        strcopy(g_sFailReason, sizeof(g_sFailReason), "slot max create fails reached");
+        return false;
+    }
+
+    if (g_fRetryBackoffSec > 0.0)
+    {
+        int shift = g_iSlotCreateFails[slot] - 1;
+        if (shift < 0) shift = 0;
+        if (shift > 2) shift = 2;
+        g_fSlotRetryAfter[slot] = GetEngineTime() + g_fRetryBackoffSec * float(1 << shift);
+    }
+
+    // D: Conditionally retain prepared point ONLY for wrong_team or ret<=0; clear for class/ingame/oob failures.
+    // Retained points undergo explicit 3.0s age check + ResolveSlotClass + FreshPoint before next spawn attempt.
+    bool canRetain = (g_bSlotHasPoint[slot]
+        && (failCat == DIAG_SFAIL_WRONG_TEAM || failCat == DIAG_SFAIL_RET_ZERO || failCat == DIAG_SFAIL_RET_NEG));
+    if (canRetain)
+    {
+        g_iSlotState[slot] = SLOT_PREPARED;
+        g_bSlotRetainedOnFail[slot] = true;
+        g_iFix1RetainedPoints++;
+    }
+    else
+    {
+        g_iSlotState[slot] = SLOT_UNPREPARED;
+        g_bSlotHasPoint[slot] = false;
+        g_bSlotBorrowed[slot] = false;
+        g_bSlotOverlap[slot] = false;
+        g_bSlotRetainedOnFail[slot] = false;
+    }
     strcopy(g_sFailReason, sizeof(g_sFailReason), "native return failed");
     return false;
 }
 
 void WaveFrame()
 {
+    if (g_bWaitingDeadBotKick) PollDeadBotKickWait();
     float now = GetEngineTime();
     if (g_iWaveState == 0)
     {
         if (now >= g_fNextCleanup)
         {
             g_fNextCleanup = now + 1.0;
+            Diag_EntryBegin(DIAG_ENTRY_KILLSI_CHECK);
             KillSICheck_Timer(null);
+            Diag_EntryEnd(DIAG_ENTRY_KILLSI_CHECK);
         }
+        Diag_EntryBegin(DIAG_ENTRY_PREFETCH);
         PrefetchFrame();
+        Diag_EntryEnd(DIAG_ENTRY_PREFETCH);
         return;
     }
 
@@ -1803,11 +2336,13 @@ void WaveFrame()
 
     if (g_iWaveState == 1)
     {
+        Diag_EntryBegin(DIAG_ENTRY_WAVE_PREPARE);
         if (now < g_fWaveDeadline && HasUnpreparedSlots())
         {
             if (Occupied() >= g_iMaxSILimit)
             {
                 g_fNoSafeSince = -1.0;
+                Diag_EntryEnd(DIAG_ENTRY_WAVE_PREPARE);
                 return;
             }
             CacheSurvivors();
@@ -1849,6 +2384,7 @@ void WaveFrame()
 
             if (HasUnpreparedSlots() && GetEngineTime() < g_fWaveDeadline && GetEngineTime() < g_fTotalDeadline)
             {
+                Diag_EntryEnd(DIAG_ENTRY_WAVE_PREPARE);
                 return;
             }
         }
@@ -1866,10 +2402,12 @@ void WaveFrame()
         {
             StartReleasePhase(GetEngineTime());
         }
+        Diag_EntryEnd(DIAG_ENTRY_WAVE_PREPARE);
     }
 
     if (g_iWaveState == 2)
     {
+        Diag_EntryBegin(DIAG_ENTRY_WAVE_RELEASE);
         float burstStart = GetEngineTime();
         float releaseHardStop = FloatMin(g_fReleaseDeadline, g_fTotalDeadline);
         if (burstStart < releaseHardStop && g_iWaveRemaining > 0)
@@ -1886,6 +2424,22 @@ void WaveFrame()
             for (int slot = 0; slot < g_iWaveTarget && g_iWaveRemaining > 0; slot++)
             {
                 if (g_iSlotState[slot] != SLOT_PREPARED) continue;
+                if (g_fSlotRetryAfter[slot] > 0.0 && GetEngineTime() < g_fSlotRetryAfter[slot])
+                {
+                    g_iFix1RetryCooldownSkips++;
+                    continue; // Per-slot backoff: skip ONLY this slot, never block healthy slots.
+                }
+                if (g_bSlotRetainedOnFail[slot] && (GetEngineTime() - g_Plan[slot].cachedAt) > 3.0)
+                {
+                    // Explicit 3.0s age check for retained points (FreshPoint itself does not check cachedAt).
+                    g_iFix1RetainedExpired++;
+                    g_iSlotState[slot] = SLOT_UNPREPARED;
+                    g_bSlotHasPoint[slot] = false;
+                    g_bSlotBorrowed[slot] = false;
+                    g_bSlotOverlap[slot] = false;
+                    g_bSlotRetainedOnFail[slot] = false;
+                    continue;
+                }
                 if (calls >= cap || PastCutoff(burstDeadline) || validationsUsed >= MAX_VALIDATIONS_PER_FRAME) break;
 
                 int zombieClass = ResolveSlotClass(slot);
@@ -1897,21 +2451,35 @@ void WaveFrame()
 
                 if (PastCutoff(burstDeadline)) break;
                 validationsUsed++;
-                if (!FreshPoint(g_Plan[slot], zombieClass, slot, g_bSlotOverlap[slot]))
+                int prevCtx = Diag_SetCtx(DIAG_CTX_FRESH_RELEASE);
+                bool freshOk = FreshPoint(g_Plan[slot], zombieClass, slot, g_bSlotOverlap[slot]);
+                Diag_SetCtx(prevCtx);
+                if (!freshOk)
                 {
                     g_iSlotState[slot] = SLOT_UNPREPARED;
                     g_bSlotHasPoint[slot] = false;
                     g_bSlotBorrowed[slot] = false;
                     g_bSlotOverlap[slot] = false;
+                    g_bSlotRetainedOnFail[slot] = false;
                     strcopy(g_sFailReason, sizeof(g_sFailReason), "live safety/class invalidated");
                     continue;
                 }
 
+                g_bSlotRetainedOnFail[slot] = false;
                 g_Plan[slot].zombieClass = zombieClass;
-                if (!TrySpawnValidatedSlot(slot, zombieClass, releaseHardStop, calls))
+                int tryResult = SPAWN_TRY_SLOT_FAIL;
+                if (!TrySpawnValidatedSlot(slot, zombieClass, releaseHardStop, calls, tryResult))
                 {
-                    // Stop Pass 1 if cutoff reached or waiting on an async bot kick.
-                    if (g_iSlotState[slot] == SLOT_PREPARED) break;
+                    if (!g_bReclaimDeadSIBots && !IsRetryControlActive())
+                    {
+                        // Exact legacy control flow when both Duty 1 and Duty 2 are OFF.
+                        if (g_iSlotState[slot] == SLOT_PREPARED) break;
+                    }
+                    else if (tryResult == SPAWN_TRY_GLOBAL_PAUSE)
+                    {
+                        // Explicit global pause/block (cutoff, MaxClients full, or active bot-kick wait); single-slot failures continue.
+                        break;
+                    }
                 }
             }
 
@@ -1919,6 +2487,7 @@ void WaveFrame()
             // 1) Independent dispersed point (>=48u) + bounded search slice
             // 2) Non-overlapping offset in another slot's blind-spot (verified with SI hull clearance + FreshPoint)
             if (calls < cap && g_iWaveRemaining > 0
+                && !g_bWaitingDeadBotKick
                 && !PastCutoff(searchDeadline)
                 && validationsUsed < MAX_VALIDATIONS_PER_FRAME
                 && Occupied() < g_iMaxSILimit)
@@ -1928,6 +2497,11 @@ void WaveFrame()
                     if ((step & 7) == 7 && PastCutoff(searchDeadline)) break;
                     int slot = (g_iReleaseCursor + step) % g_iWaveTarget;
                     if (g_iSlotState[slot] != SLOT_UNPREPARED) continue;
+                    if (g_fSlotRetryAfter[slot] > 0.0 && GetEngineTime() < g_fSlotRetryAfter[slot])
+                    {
+                        g_iFix1RetryCooldownSkips++;
+                        continue;
+                    }
                     g_iReleaseCursor = (slot + 1) % g_iWaveTarget;
 
                     int zombieClass = ResolveSlotClass(slot);
@@ -1961,7 +2535,8 @@ void WaveFrame()
                         g_iReplenished++;
                         if (!PastCutoff(burstDeadline))
                         {
-                            TrySpawnValidatedSlot(slot, zombieClass, burstDeadline, calls);
+                            int catchupTryResult = SPAWN_TRY_SLOT_FAIL;
+                            TrySpawnValidatedSlot(slot, zombieClass, burstDeadline, calls, catchupTryResult);
                         }
                     }
                     break; // Strictly one catch-up slot attempt per frame so zero-spawn frames stay cheap.
@@ -1969,7 +2544,7 @@ void WaveFrame()
             }
 
             float cost = GetEngineTime() - burstStart;
-            if (calls > 0)
+            if (calls > 0 && !g_bDiagLowLog)
             {
                 LogMessage("[test12-burst] wave=%d phase=attempted calls_frame=%d attempted=%d first=%.3f last=%.3f",
                     g_iWaveGeneration, calls, g_iNativeCalls, g_fFirstNative, g_fLastNative);
@@ -1985,11 +2560,20 @@ void WaveFrame()
                 strcopy(g_sFailReason, sizeof(g_sFailReason), "release deadline/budget");
             }
         }
+        Diag_EntryEnd(DIAG_ENTRY_WAVE_RELEASE);
     }
 
     if (g_iWaveState == 3)
     {
-        for (int slot = 0; slot < g_iWaveTarget; slot++) if (g_iPendingUserId[slot] != 0) return;
+        Diag_EntryBegin(DIAG_ENTRY_WAVE_VERIFY);
+        for (int slot = 0; slot < g_iWaveTarget; slot++)
+        {
+            if (g_iPendingUserId[slot] != 0)
+            {
+                Diag_EntryEnd(DIAG_ENTRY_WAVE_VERIFY);
+                return;
+            }
+        }
         int spawnedOk, createFailedSlots, unreleasedSlots, sharedSpawned, overlapSpawned;
         TallyWaveSlots(spawnedOk, createFailedSlots, unreleasedSlots, sharedSpawned, overlapSpawned);
         if (spawnedOk == g_iWaveTarget)
@@ -2008,13 +2592,16 @@ void WaveFrame()
         {
             FinishWave("partial: deadline_unreleased");
         }
+        Diag_EntryEnd(DIAG_ENTRY_WAVE_VERIFY);
         return;
     }
 
     if (now >= g_fNextCleanup)
     {
         g_fNextCleanup = now + 1.0;
+        Diag_EntryBegin(DIAG_ENTRY_KILLSI_CHECK);
         KillSICheck_Timer(null);
+        Diag_EntryEnd(DIAG_ENTRY_KILLSI_CHECK);
     }
 }
 
@@ -2033,6 +2620,11 @@ public void Event_OnRoundStart(Event event, const char[] name, bool dontBroadcas
 public void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast) 
 {
     Reset();
+    if (g_bDiagEnabled)
+    {
+        Diag_EmitSessionReport("round_end");
+        EmitFix1Summary("round_end");
+    }
 }
 
 public void Event_PlayerLeftSafeArea(Event event, const char[] name, bool dontBroadcast)
@@ -2105,16 +2697,30 @@ public Action L4D_OnFirstSurvivorLeftSafeArea(int client)
 
 public Action L4D_OnSpawnSpecial(int &zombieClass, const float vecPos[3], const float vecAng[3])
 {
+    Diag_OnSpawnSpecialPreHook(zombieClass);
     if (!g_bCanSpawn && g_bBlockSpawn)
     {
         #if DEBUG
-        char sClassName[32];
-        GetZombieClassName(zombieClass, sClassName, sizeof(sClassName));
-        PrintToServer("[AdvSpawn] Blocked a native %s spawn.", sClassName);
+        if (!g_bDiagLowLog)
+        {
+            char sClassName[32];
+            GetZombieClassName(zombieClass, sClassName, sizeof(sClassName));
+            PrintToServer("[AdvSpawn] Blocked a native %s spawn.", sClassName);
+        }
         #endif
         return Plugin_Handled;
     }
     return Plugin_Continue;
+}
+
+public void L4D_OnSpawnSpecial_Post(int client, int zombieClass, const float vecPos[3], const float vecAng[3])
+{
+    Diag_OnSpawnSpecialPostHook(client, zombieClass);
+}
+
+public void L4D_OnSpawnSpecial_PostHandled(int client, int zombieClass, const float vecPos[3], const float vecAng[3])
+{
+    Diag_OnSpawnSpecialPostHandledHook(client, zombieClass);
 }
 
 public void ConVarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
@@ -2161,6 +2767,7 @@ public Action FirstSpawn_Timer(Handle timer)
  */
 public Action KillSICheck_Timer(Handle timer)
 {
+    int prevCtx = Diag_SetCtx(DIAG_CTX_KILLSI);
     CacheSurvivors();
     float now = GetEngineTime();
 
@@ -2174,6 +2781,7 @@ public Action KillSICheck_Timer(Handle timer)
             g_fInvisibleSince[i] = -1.0;
             g_fFarSince[i] = -1.0;
         }
+        Diag_SetCtx(prevCtx);
         return Plugin_Continue;
     }
     float farThreshold   = FiniteSetting(g_cvRecoveryFar, 1200.0, 500.0, 100000.0);
@@ -2269,13 +2877,17 @@ public Action KillSICheck_Timer(Handle timer)
             char sClass[24], reason[24];
             GetZombieClassName(GetSafeZombieClass(i), sClass, sizeof(sClass));
             strcopy(reason, sizeof(reason), reclaimMotionless ? "stuck_motionless" : (reclaimNoProgress ? "stuck_no_progress" : "far_straggler"));
-            LogMessage("[test12] reclaim reason=%s userid=%d class=%s min_dist=%.0f stationary=%.1f no_progress=%.1f invisible=%.1f far=%.1f; suicide for next wave",
-                reason, g_iOwnedUserId[i], sClass, minDist, stationarySecs, noProgressSecs, invisibleSecs,
-                g_fFarSince[i] >= 0.0 ? (now - g_fFarSince[i]) : 0.0);
+            if (!g_bDiagLowLog)
+            {
+                LogMessage("[test12] reclaim reason=%s userid=%d class=%s min_dist=%.0f stationary=%.1f no_progress=%.1f invisible=%.1f far=%.1f; suicide for next wave",
+                    reason, g_iOwnedUserId[i], sClass, minDist, stationarySecs, noProgressSecs, invisibleSecs,
+                    g_fFarSince[i] >= 0.0 ? (now - g_fFarSince[i]) : 0.0);
+            }
             ClearOwned(i);
             ForcePlayerSuicide(i);
         }
     }
+    Diag_SetCtx(prevCtx);
     return Plugin_Continue;
 }
 
@@ -2336,11 +2948,20 @@ void GetCvars()
     g_iNumGroups = g_cvNumGroups.IntValue;
     if (g_iNumGroups < 1) g_iNumGroups = 1;
     if (g_iNumGroups > 100) g_iNumGroups = 100;
+
+    if (g_cvReclaimDeadSIBots != null) g_bReclaimDeadSIBots = g_cvReclaimDeadSIBots.BoolValue;
+    if (g_cvReclaimTimeout != null) g_fReclaimTimeout = FiniteSetting(g_cvReclaimTimeout, 0.5, 0.05, 2.0);
+    if (g_cvRetryBackoffSec != null) g_fRetryBackoffSec = FiniteSetting(g_cvRetryBackoffSec, 0.0, 0.0, 2.0);
+    if (g_cvSlotMaxFails != null) g_iSlotMaxFails = g_cvSlotMaxFails.IntValue;
+    if (g_iSlotMaxFails < 0) g_iSlotMaxFails = 0;
+    if (!g_bReclaimDeadSIBots) ResetDeadBotKickWait();
+    g_bDiagDeadBotExp = false;
 }
 
 void Reset()
 {
     FinishWave("cancelled by Reset");
+    ResetDeadBotKickWait();
     g_iWaveGeneration++;
     delete g_hPrefetch;
     g_bPrefetchActive = false;
@@ -2410,7 +3031,16 @@ int GetSafeZombieClass(int entity)
 
 bool IsValidSpawnPosition(float pos[3], int zombieClass)
 {
-    if (IsVectorZero(pos) || WillStuck(pos)) return false;
+    if (IsVectorZero(pos)) return false;
+
+    Diag_LeafBegin(DIAG_LEAF_HULL_TRACE);
+    int traces = 1;
+    if (WillStuck(pos))
+    {
+        Diag_LeafEnd(DIAG_LEAF_HULL_TRACE, traces);
+        Diag_RecordHullTraces(traces);
+        return false;
+    }
     
     switch (zombieClass)
     {
@@ -2420,7 +3050,13 @@ bool IsValidSpawnPosition(float pos[3], int zombieClass)
             checkPos[0] = pos[0];
             checkPos[1] = pos[1];
             checkPos[2] = pos[2] + 50.0;
-            if (WillStuck(checkPos)) return false;
+            traces++;
+            if (WillStuck(checkPos))
+            {
+                Diag_LeafEnd(DIAG_LEAF_HULL_TRACE, traces);
+                Diag_RecordHullTraces(traces);
+                return false;
+            }
         }
         case SPITTER:
         {
@@ -2428,13 +3064,21 @@ bool IsValidSpawnPosition(float pos[3], int zombieClass)
             checkPos[0] = pos[0];
             checkPos[1] = pos[1];
             checkPos[2] = pos[2] - 18.0;
+            traces++;
             Handle trace = TR_TraceRayFilterEx(pos, checkPos, MASK_SOLID, RayType_EndPoint, TraceFilter_IgnorePlayers);
             bool hasGround = TR_DidHit(trace);
             delete trace;
-            if (!hasGround) return false;
+            if (!hasGround)
+            {
+                Diag_LeafEnd(DIAG_LEAF_HULL_TRACE, traces);
+                Diag_RecordHullTraces(traces);
+                return false;
+            }
         }
     }
     
+    Diag_LeafEnd(DIAG_LEAF_HULL_TRACE, traces);
+    Diag_RecordHullTraces(traces);
     return true;
 }
 
@@ -2478,10 +3122,12 @@ bool WillStuck(float pos[3])
 
 bool IsPositionVisibleToClient(const float targetPos[3], int client)
 {
+    Diag_LeafBegin(DIAG_LEAF_VIS_TRACE);
     float clientEyePos[3];
     clientEyePos = g_fSurvivorEye[client];
 
     float z_offsets[3] = { 72.0, 60.0, 10.0 };
+    int rays = 0;
 
     for (int i = 0; i < 3; i++)
     {
@@ -2489,17 +3135,22 @@ bool IsPositionVisibleToClient(const float targetPos[3], int client)
         compensatedTargetPos = targetPos;
         compensatedTargetPos[2] += z_offsets[i];
 
+        rays++;
         Handle trace = TR_TraceRayFilterEx(clientEyePos, compensatedTargetPos, MASK_SOLID_BRUSHONLY, RayType_EndPoint, TraceFilter_IgnorePlayers);
 
         if (!TR_DidHit(trace))
         {
             delete trace;
+            Diag_LeafEnd(DIAG_LEAF_VIS_TRACE, rays);
+            Diag_RecordVisRays(rays, true);
             return true; 
         }
 
         delete trace;
     }
 
+    Diag_LeafEnd(DIAG_LEAF_VIS_TRACE, rays);
+    Diag_RecordVisRays(rays, false);
     return false;
 }
 
@@ -2562,6 +3213,12 @@ public void OnClientDisconnect(int client)
 public void OnPluginEnd()
 {
     Reset();
+    if (g_bDiagEnabled)
+    {
+        Diag_EmitSessionReport("plugin_end");
+        EmitFix1Summary("plugin_end");
+    }
+    Diag_Shutdown();
     delete g_hSDKFindRandomSpot;
 }
 
@@ -2583,8 +3240,11 @@ void MaybeExpand(float now)
     strcopy(g_sSearchPhase, sizeof(g_sSearchPhase), "no safe candidate");
     g_iStageNavVisited = 0;
     g_iStageEngineCalls = 0;
-    LogMessage("[test12] expand=%d range=%.0f flow=%.0f reason=%s", g_iExpansionSteps,
-        g_fEffectiveRange, g_fEffectiveFlow, g_sSearchPhase);
+    if (!g_bDiagLowLog)
+    {
+        LogMessage("[test12] expand=%d range=%.0f flow=%.0f reason=%s", g_iExpansionSteps,
+            g_fEffectiveRange, g_fEffectiveFlow, g_sSearchPhase);
+    }
 }
 
 bool PendingSame(int slot)
@@ -2630,8 +3290,11 @@ void ResolvePending()
         {
             g_iKilledAfterSpawn++;
             g_iSlotState[slot] = SLOT_KILLED_AFTER_SPAWN;
-            LogMessage("[test12-burst] wave=%d phase=killed_after_spawn slot=%d class=%d killed_after_spawn=%d verified=%d/%d",
-                g_iWaveGeneration, slot, g_iPendingClass[slot], g_iKilledAfterSpawn, g_iVerified, g_iWaveTarget);
+            if (!g_bDiagLowLog)
+            {
+                LogMessage("[test12-burst] wave=%d phase=killed_after_spawn slot=%d class=%d killed_after_spawn=%d verified=%d/%d",
+                    g_iWaveGeneration, slot, g_iPendingClass[slot], g_iKilledAfterSpawn, g_iVerified, g_iWaveTarget);
+            }
             g_iPendingUserId[slot] = 0;
             g_iPendingRef[slot] = INVALID_ENT_REFERENCE;
             g_bPendingKilled[slot] = false;
@@ -2647,8 +3310,11 @@ void ResolvePending()
             RefreshProgress(client, now);
             g_fFarSince[client] = -1.0;
             g_iVerified++;
-            LogMessage("[test12-burst] wave=%d phase=verified slot=%d class=%d verified=%d/%d",
-                g_iWaveGeneration, slot, g_iPendingClass[slot], g_iVerified, g_iWaveTarget);
+            if (!g_bDiagLowLog)
+            {
+                LogMessage("[test12-burst] wave=%d phase=verified slot=%d class=%d verified=%d/%d",
+                    g_iWaveGeneration, slot, g_iPendingClass[slot], g_iVerified, g_iWaveTarget);
+            }
             g_iSlotState[slot] = SLOT_VERIFIED;
             g_iPendingUserId[slot] = 0;
             g_iPendingRef[slot] = INVALID_ENT_REFERENCE;
@@ -2657,24 +3323,45 @@ void ResolvePending()
         else
         {
             g_iCreateFailCalls++;
+            Diag_SpawnProbePostVerifyFail();
             if (!g_bSlotCreateFailed[slot])
             {
                 g_bSlotCreateFailed[slot] = true;
                 g_iWaveFailures++;
             }
             strcopy(g_sFailReason, sizeof(g_sFailReason), "pending entity/ghost/cap verification failed");
+            Diag_ClearSlotActual(slot);
             CancelPending(slot);
-            if (g_iWaveState == 2 && now < g_fReleaseDeadline && now < g_fTotalDeadline)
+            if (IsRetryControlActive())
+            {
+                g_iSlotCreateFails[slot]++;
+            }
+            bool hitMaxFails = (IsRetryControlActive() && g_iSlotMaxFails > 0 && g_iSlotCreateFails[slot] >= g_iSlotMaxFails);
+            if (!hitMaxFails && g_iWaveState == 2 && now < g_fReleaseDeadline && now < g_fTotalDeadline)
             {
                 g_iWaveRemaining++;
                 g_iSlotState[slot] = SLOT_UNPREPARED;
                 g_bSlotHasPoint[slot] = false;
                 g_bSlotBorrowed[slot] = false;
                 g_bSlotOverlap[slot] = false;
+                g_bSlotRetainedOnFail[slot] = false;
+                if (IsRetryControlActive() && g_fRetryBackoffSec > 0.0)
+                {
+                    int shift = g_iSlotCreateFails[slot] - 1;
+                    if (shift < 0) shift = 0;
+                    if (shift > 2) shift = 2;
+                    g_fSlotRetryAfter[slot] = now + g_fRetryBackoffSec * float(1 << shift);
+                }
             }
             else
             {
                 g_iSlotState[slot] = SLOT_CREATE_FAILED;
+                g_bSlotHasPoint[slot] = false;
+                g_bSlotBorrowed[slot] = false;
+                g_bSlotOverlap[slot] = false;
+                g_bSlotRetainedOnFail[slot] = false;
+                g_fSlotRetryAfter[slot] = 0.0;
+                if (hitMaxFails) g_iFix1RetrySlotTerminals++;
             }
         }
     }
