@@ -4,7 +4,7 @@ L4D2 HoongDou's Server Scripting and some Plugins
 红豆服的插件包以及一些源码。
 
 ## Using sourcemod v 1.10 & v 1.9.0 compile ,maybe update @ 1.12
-使用sourcemod v1.10和 v1.9.0 进行编译 ，近期更新的插件会使用较新的1.12 -git7165进行重构和更新。
+使用sourcemod v1.10和 v1.9.0 进行编译 ，近期更新的插件会使用较新的1.12 -git7200进行重构和更新。
 
 ## Folder Scripting is my Compiler Environment
 Scripting是编译环境，有兴趣的可以自行下载。
