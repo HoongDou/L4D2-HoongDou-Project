@@ -1,0 +1,187 @@
+"Cfgs"
+{
+	"常用投票"
+	{
+		"exec vote/restartmap.cfg"
+		{
+			"message" "重开地图"
+		}
+		"sm_votekick"
+		{
+			"message" "投票踢人"
+		}
+		"exec vote/onmod.cfg"
+		{
+   		"message" "开启mod"
+	 	}
+		"exec vote/offmod.cfg"
+		{
+   		"message" "关闭mod"
+	 	}
+		"exec vote/ononelife.cfg"
+		{
+   		"message" "开启死门模式"
+	 	}
+		"exec vote/offonelife.cfg"
+		{
+   		"message" "关闭死门模式"
+	 	}
+		"exec vote/4people.cfg"
+		{
+   		"message" "关闭旁观"
+	 	}
+		"exec vote/6people.cfg"
+		{
+			"message" "开启旁观到6人"
+		}
+		"exec vote/16people.cfg"
+		{
+			"message" "开启旁观到16人"		
+		}
+		"sm_rs"
+		{
+			"message" "重启服务器"
+		}
+	}
+	"杀特回血"
+	{
+		"exec vote/killheal/0.cfg"
+		{
+			"message" "关闭杀特回血"
+		}
+		"exec vote/killheal/1.cfg"
+		{
+			"message" "击杀特感回复 1 点实血"
+		}
+		"exec vote/killheal/2.cfg"
+		{
+			"message" "击杀特感回复 2 点实血"
+		}
+		"exec vote/killheal/5.cfg"
+		{
+			"message" "击杀特感回复 5 点实血"
+		}
+		"exec vote/killheal/10.cfg"
+		{
+			"message" "击杀特感回复 10 点实血"
+		}
+		"exec vote/killheal/15.cfg"
+		{
+			"message" "击杀特感回复 15 点实血"
+		}
+		"exec vote/killheal/20.cfg"
+		{
+			"message" "击杀特感回复 20 点实血"
+		}
+		"exec vote/killheal/25.cfg"
+		{
+			"message" "击杀特感回复 25 点实血"
+		}
+		"exec vote/killheal/50.cfg"
+		{
+			"message" "击杀特感回复 50 点实血"
+		}
+	}
+	"无限子弹"
+	{
+		"exec vote/ammo/0.cfg"
+		{
+			"message" "关闭无限子弹"
+		}
+		"exec vote/ammo/1.cfg"
+		{
+			"message" "无限子弹(仅后备弹药)"
+		}
+		"exec vote/ammo/2.cfg"
+		{
+			"message" "无限子弹(子弹不消耗)"
+		}
+	}
+	"更换地图"
+	{
+		"sm_map c1m1_hotel"
+		{
+			"message" "死亡中心"
+		}
+		"sm_map c2m1_highway"
+		{
+			"message" "黑色狂欢节"
+		}
+		"sm_map c3m1_plankcountry"
+		{
+			"message" "沼泽激战"
+		}
+		"sm_map c4m1_milltown_a"
+		{
+			"message" "暴风骤雨"
+		}
+		"sm_map c5m1_waterfront"
+		{
+			"message" "教区"
+		}
+		"sm_map c6m1_riverbank"
+		{
+			"message" "消逝"
+		}
+		"sm_map c7m1_docks"
+		{
+			"message" "牺牲"
+		}
+		"sm_map c8m1_apartment"
+		{
+			"message" "毫不留情"
+		}
+		"sm_map c9m1_alleys"
+		{
+			"message" "坠机险途"
+		}
+		"sm_map c10m1_caves"
+		{
+			"message" "死亡丧钟"
+		}
+		"sm_map c11m1_greenhouse"
+		{
+			"message" "寂静时分"
+		}
+		"sm_map c12m1_hilltop"
+		{
+			"message" "血腥收获"
+		}		
+	}
+	"更换模式"
+	{
+		"exec match/hoongdou/1v1"
+		{
+			"message" "HoongDou Single - 1人"
+		}
+		"exec match/hoongdou/2v2"
+		{
+			"message" "HoongDou Double - 2人"
+		}
+		"exec match/hoongdou/3v3"
+		{
+			"message" "HoongDou Triple - 3人"
+		}
+		"exec match/hoongdou/4v4"
+		{
+			"message" "红豆欢乐模式"
+		}
+		"exec match/zonemod/4v4"
+		{
+			"message" "zonemod 4v4"
+		}
+			"exec match/zonemod/3v3"
+		{
+			"message" "zonemod 3v3"
+		}
+		"exec match/zonemod/2v2"
+		{
+			"message" "zonemod 2v2"
+		}
+		"exec match/zonemod/1v1"
+		{
+			"message" "zonemod 1v1"
+		}
+	}
+}
+

@@ -1,0 +1,146 @@
+"MatchModes"
+{
+	"HoongDou Configs"
+	{
+		"hoongdou"
+		{
+			"name" "HoongDou v1.7"
+		}
+		"hoongdou_single"
+		{
+			"name" "HoongDou Single (1 Survivor)"
+		}
+		"hoongdou_double"
+		{
+			"name" "HoongDou Double (2 Survivor)"
+		}
+		"hoongdou_triple"
+		{
+			"name" "HoongDou Triple (3 Survivor)"
+		}
+	}
+	"ZoneMod Configs"
+	{
+		"zonemod"
+		{
+			"name" "ZoneMod 2.9.2b"
+		}
+		"zoneretro"
+		{
+			"name" "ZoneMod Retro 2.9.2b"
+		}
+		"zm3v3"
+		{
+			"name" "3v3 ZoneMod 2.9.2b"
+		}
+		"zm2v2"
+		{
+			"name" "2v2 ZoneMod 2.9.2b"
+		}
+		"zm1v1"
+		{
+			"name" "1v1 ZoneMod 2.9.2b"
+		}
+	}
+	"NeoMod Configs"
+	{
+		"neomod"
+		{
+			"name" "NeoMod Tourney 0.4a"
+		}
+	}
+	"NextMod Configs"
+	{
+		"nextmod"
+		{
+			"name" "NextMod 1.0.5"
+		}
+		"nextmod3v3"
+		{
+			"name" "3v3 NextMod 1.0.5"
+		}
+		"nextmod2v2"
+		{
+			"name" "2v2 NextMod 1.0.5"
+		}
+		"nextmod1v1"
+		{
+			"name" "1v1 NextMod 1.0.5"
+		}
+	}
+	"Promod Configs"
+	{
+		"pmelite"
+		{
+			"name" "Promod Elite 1.1"
+		}
+		"deadman"
+		{
+			"name" "Deadman 5.0.3"
+		}
+	}
+	"Acemod Revamped Configs"
+	{
+		"acemodrv"
+		{
+			"name" "Acemod RV 1.3"
+		}
+		"amrv3v3"
+		{
+			"name" "3v3 Acemod RV 1.3"
+		}
+		"amrv2v2"
+		{
+			"name" "2v2 Acemod RV 1.3"
+		}
+		"amrv1v1"
+		{
+			"name" "1v1 Acemod RV 1.3"
+		}
+	}
+	"EQ Configs"
+	{
+		"eq"
+		{
+			"name" "Equilibrium 3.0c"
+		}
+		"eq3v3"
+		{
+			"name" "3v3 EQ 3.0c"
+		}
+		"eq2v2"
+		{
+			"name" "2v2 EQ 3.0c"
+		}
+		"eq1v1"
+		{
+			"name" "1v1 EQ 3.0c"
+		}
+	}
+	"Apex Configs"
+	{
+		"apex"
+		{
+			"name" "Apex 1.1.2"
+		}
+	}
+	"Hunters Configs"
+	{
+		"zonehunters"
+		{
+			"name" "ZoneHunters 2.9.2b"
+		}
+		"zh3v3"
+		{
+			"name" "3v3 ZoneHunters 2.9.2b"
+		}
+		"zh2v2"
+		{
+			"name" "2v2 ZoneHunters 2.9.2b"
+		}
+		"zh1v1"
+		{
+			"name" "1v1 ZoneHunters 2.9.2b"
+		}
+	}
+}

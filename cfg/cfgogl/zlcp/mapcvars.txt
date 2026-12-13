@@ -1,0 +1,7 @@
+"MapCvars"
+{
+	""c8m4_interior"
+	{
+		"z_finale_spawn_safety_range 600 "	"500"
+	}
+}

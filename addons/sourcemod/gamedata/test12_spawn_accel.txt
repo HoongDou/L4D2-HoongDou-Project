@@ -1,0 +1,105 @@
+// ============================================================================
+// Binary-bound Package 2A verified gamedata archive (NOT generic Linux offsets)
+//
+// Verified target binary:
+//   Platform : Linux x86 (32-bit srcds_linux)
+//   Binary   : server_srv.so
+//   Map(s)   : c2m1_highway (6520/6520 areas, 0 mismatches vs left4dhooks;
+//              NE/SW 20 vs 0 bilinear world-trace votes; shadow grid 0 mismatches)
+//   Pending  : Cross-map verification on additional maps; Package 2B connections
+//
+// NOTE: Package 2B connection keys below remain DISABLED (ConnectMode=0, -1)
+//       until verified via 'sm_t12accel_probe connprobe' + 'verifyconn'.
+// ============================================================================
+"Games"
+{
+	"left4dead2"
+	{
+		"Keys"
+		{
+			"BaseGameConf"	"l4d2_si_spawn_control"
+		}
+
+		"Offsets"
+		{
+			"TheNavAreas::Memory"
+			{
+				"linux"		"0"
+				"windows"	"-1"
+			}
+
+			"CNavArea::m_id"
+			{
+				"linux"		"140"
+				"windows"	"-1"
+			}
+			"CNavArea::m_nwCorner"
+			{
+				"linux"		"4"
+				"windows"	"-1"
+			}
+			"CNavArea::m_seCorner"
+			{
+				"linux"		"16"
+				"windows"	"-1"
+			}
+			"CNavArea::m_neZ"
+			{
+				"linux"		"36"
+				"windows"	"-1"
+			}
+			"CNavArea::m_swZ"
+			{
+				"linux"		"40"
+				"windows"	"-1"
+			}
+			"CNavArea::m_center"
+			{
+				"linux"		"44"
+				"windows"	"-1"
+			}
+			"CNavArea::m_attributeFlags"
+			{
+				"linux"		"84"
+				"windows"	"-1"
+			}
+			"CNavArea::m_isBlocked"
+			{
+				"linux"		"-1"
+				"windows"	"-1"
+			}
+
+			// Package 2B-1 connections (DISABLED until connprobe + verifyconn pass)
+			"CNavArea::ConnectMode"
+			{
+				"linux"		"2"
+				"windows"	"0"
+			}
+			"CNavArea::ConnectElemStride"
+			{
+				"linux"		"8"
+				"windows"	"8"
+			}
+			"CNavArea::m_connect_N"
+			{
+				"linux"		"88"
+				"windows"	"-1"
+			}
+			"CNavArea::m_connect_E"
+			{
+				"linux"		"92"
+				"windows"	"-1"
+			}
+			"CNavArea::m_connect_S"
+			{
+				"linux"		"96"
+				"windows"	"-1"
+			}
+			"CNavArea::m_connect_W"
+			{
+				"linux"		"100"
+				"windows"	"-1"
+			}
+		}
+	}
+}
