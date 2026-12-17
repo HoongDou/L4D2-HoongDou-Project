@@ -11,6 +11,11 @@
 #define WALL_LAUNCH_SUPPRESS_TIME 0.15
 #define WALL_MAX_ABS_NORMAL_Z     0.3
 
+#define FLIGHT_MIN_SPEED          1.0
+#define FLIGHT_ANGLE_EPS          0.01
+#define FLIGHT_WISH_CROSS_EPS     0.001
+#define FLIGHT_WRITE_DIFF_SQ_EPS  0.0001
+
 enum WallProbeResult
 {
     WallProbe_Clear = 0,
@@ -22,8 +27,8 @@ public Plugin myinfo =
 {
     name = "L4D2 Special Hunter",
     author = "HoongDou",
-    description = "Per-life and per-lunge randomized AI Hunter lunge power, pitch, upward boost, and pre-movement air acceleration",
-    version = "1.4.1",
+    description = "Per-life and per-lunge randomized AI Hunter lunge power, pitch, upward boost, and inertial arc air acceleration",
+    version = "1.5.1",
     url = ""
 };
 
@@ -41,19 +46,31 @@ ConVar
     g_MinPitchMax,
     g_LungeUpMin,
     g_LungeUpMax,
+    g_TurnAngleMin,
+    g_TurnAngleMax,
+    g_TurnRateMin,
+    g_TurnRateMax,
+    g_MomentumKeep,
+    g_BlockReverse,
     g_NativeAA;
 
 bool
     g_Special[MAXPLAYERS + 1],
     g_Pending[MAXPLAYERS + 1],
     g_TouchHooked[MAXPLAYERS + 1],
-    g_OnWall[MAXPLAYERS + 1];
+    g_OnWall[MAXPLAYERS + 1],
+    g_FlightActive[MAXPLAYERS + 1];
 
 float
     g_LifeAA[MAXPLAYERS + 1],
     g_LifePower[MAXPLAYERS + 1],
     g_LifeMinPitch[MAXPLAYERS + 1],
     g_LifeLungeUp[MAXPLAYERS + 1],
+    g_LifeTurnAngle[MAXPLAYERS + 1],
+    g_LifeTurnRate[MAXPLAYERS + 1],
+    g_FlightBaseDir[MAXPLAYERS + 1][2],
+    g_FlightStartSpeed[MAXPLAYERS + 1],
+    g_FlightDecelBudget[MAXPLAYERS + 1],
     g_PendingExpire[MAXPLAYERS + 1],
     g_NextWallReroll[MAXPLAYERS + 1],
     g_WallSuppressUntil[MAXPLAYERS + 1],
@@ -64,9 +81,21 @@ float
 int
     g_LaunchCount[MAXPLAYERS + 1],
     g_AATicks[MAXPLAYERS + 1],
-    g_WallRerolls[MAXPLAYERS + 1];
+    g_WallRerolls[MAXPLAYERS + 1],
+    g_FlightId[MAXPLAYERS + 1];
 
 bool g_CheckedSurfaceFriction, g_HasSurfaceFriction;
+
+// Optional timed single-Hunter trace sampling (disabled by default).
+float g_TraceEndTime = 0.0;
+int g_TraceTargetSerial = 0;
+int g_TraceViewerSerial = 0;
+bool g_TraceTickArmed[MAXPLAYERS + 1];
+bool g_TraceTickWrote[MAXPLAYERS + 1];
+float g_TraceWishYaw[MAXPLAYERS + 1];
+float g_TracePreXY[MAXPLAYERS + 1][2];
+float g_TraceWriteXY[MAXPLAYERS + 1][2];
+float g_TraceWriteZ[MAXPLAYERS + 1];
 
 public void OnPluginStart()
 {
@@ -74,7 +103,7 @@ public void OnPluginStart()
         SetFailState("This plugin requires Left 4 Dead 2.");
 
     g_Chance = CreateConVar("sm_hunter_special_chance", "35.0", "Chance per AI Hunter spawn, percent (0=none, 100=all). Future spawns only.", FCVAR_NONE, true, 0.0, true, 100.0);
-    g_RerollOnLunge = CreateConVar("sm_hunter_special_reroll_on_lunge", "1", "Reroll power/AA/min_pitch/lunge_up on each lunge or wall-kick (0=spawn once, 1=every lunge).", FCVAR_NONE, true, 0.0, true, 1.0);
+    g_RerollOnLunge = CreateConVar("sm_hunter_special_reroll_on_lunge", "1", "Reroll power/AA/min_pitch/lunge_up/turn params on each lunge or wall-kick (0=spawn once, 1=every lunge).", FCVAR_NONE, true, 0.0, true, 1.0);
     g_RerollOnWall = CreateConVar("sm_hunter_special_reroll_on_wall", "1", "Reroll AA once per continuous contact with a near-vertical map brush wall in mid-air (0=off, 1=on).", FCVAR_NONE, true, 0.0, true, 1.0);
     g_WallCooldown = CreateConVar("sm_hunter_special_wall_cooldown", "0.25", "Extra minimum seconds guard between separate passive wall-contact AA rerolls.", FCVAR_NONE, true, 0.0, true, 5.0);
     g_WallDetachTime = CreateConVar("sm_hunter_special_wall_detach_time", "0.08", "Seconds cleanly separated from a wall before wall-contact state resets.", FCVAR_NONE, true, 0.0, true, 1.0);
@@ -82,14 +111,23 @@ public void OnPluginStart()
     g_AAMin = CreateConVar("sm_hunter_special_aa_min", "1000.0", "Minimum target air acceleration for special AI Hunters.", FCVAR_NONE, true, 0.0, true, 10000.0);
     g_AAMax = CreateConVar("sm_hunter_special_aa_max", "2000.0", "Maximum target air acceleration for special AI Hunters.", FCVAR_NONE, true, 0.0, true, 10000.0);
 
-    g_PowerMin = CreateConVar("sm_hunter_special_power_min", "750.0", "Minimum launch vector magnitude, units/sec.", FCVAR_NONE, true, 1.0, true, 5000.0);
+    g_PowerMin = CreateConVar("sm_hunter_special_power_min", "600.0", "Minimum launch vector magnitude, units/sec.", FCVAR_NONE, true, 1.0, true, 5000.0);
     g_PowerMax = CreateConVar("sm_hunter_special_power_max", "850.0", "Maximum launch vector magnitude, units/sec.", FCVAR_NONE, true, 1.0, true, 5000.0);
 
     g_MinPitchMin = CreateConVar("sm_hunter_special_min_pitch_min", "18.0", "Minimum upward launch pitch lower bound in degrees (0=off).", FCVAR_NONE, true, 0.0, true, 75.0);
     g_MinPitchMax = CreateConVar("sm_hunter_special_min_pitch_max", "32.0", "Minimum upward launch pitch upper bound in degrees (0=off).", FCVAR_NONE, true, 0.0, true, 75.0);
 
-    g_LungeUpMin = CreateConVar("sm_hunter_special_lunge_up_min", "120.0", "Minimum extra upward Z velocity on launch, units/sec (0=off).", FCVAR_NONE, true, 0.0, true, 2000.0);
-    g_LungeUpMax = CreateConVar("sm_hunter_special_lunge_up_max", "260.0", "Maximum extra upward Z velocity on launch, units/sec (0=off).", FCVAR_NONE, true, 0.0, true, 2000.0);
+    g_LungeUpMin = CreateConVar("sm_hunter_special_lunge_up_min", "20.0", "Minimum extra upward Z velocity on launch, units/sec (0=off).", FCVAR_NONE, true, 0.0, true, 2000.0);
+    g_LungeUpMax = CreateConVar("sm_hunter_special_lunge_up_max", "220.0", "Maximum extra upward Z velocity on launch, units/sec (0=off).", FCVAR_NONE, true, 0.0, true, 2000.0);
+
+    g_TurnAngleMin = CreateConVar("sm_hunter_special_turn_angle_min", "0.0", "Minimum shared left/right turn half-angle in degrees per lunge (0..90).", FCVAR_NONE, true, 0.0, true, 90.0);
+    g_TurnAngleMax = CreateConVar("sm_hunter_special_turn_angle_max", "90.0", "Maximum shared left/right turn half-angle in degrees per lunge (0..90).", FCVAR_NONE, true, 0.0, true, 90.0);
+
+    g_TurnRateMin = CreateConVar("sm_hunter_special_turn_rate_min", "100.0", "Minimum max horizontal turn rate in degrees/sec.", FCVAR_NONE, true, 0.0);
+    g_TurnRateMax = CreateConVar("sm_hunter_special_turn_rate_max", "160.0", "Maximum max horizontal turn rate in degrees/sec.", FCVAR_NONE, true, 0.0);
+
+    g_MomentumKeep = CreateConVar("sm_hunter_special_momentum_keep", "0.80", "Fraction of starting horizontal lunge speed preserved against plugin deceleration (0..1).", FCVAR_NONE, true, 0.0, true, 1.0);
+    g_BlockReverse = CreateConVar("sm_hunter_special_block_reverse", "1", "Block plugin reverse braking along current horizontal velocity (1=block, 0=allow within budget/angle/rate).", FCVAR_NONE, true, 0.0, true, 1.0);
 
     g_NativeAA = FindConVar("sv_airaccelerate");
     if (g_NativeAA == null)
@@ -104,6 +142,7 @@ public void OnPluginStart()
     HookEvent("round_start", Event_Reset);
     HookEvent("round_end", Event_Reset);
     RegAdminCmd("sm_hunter_special_status", Command_Status, ADMFLAG_GENERIC, "List living AI Hunters and their current randomized parameters.");
+    RegAdminCmd("sm_hunter_special_trace", Command_Trace, ADMFLAG_GENERIC, "Timed single-Hunter telemetry sampling: sm_hunter_special_trace <seconds> [userid] (0=stop).");
 }
 
 void UnhookTouch(int client)
@@ -125,16 +164,29 @@ void ResetWallState(int client)
     g_WallNormal[client][2] = 0.0;
 }
 
+void ResetFlightState(int client)
+{
+    g_FlightActive[client] = false;
+    g_FlightBaseDir[client][0] = 0.0;
+    g_FlightBaseDir[client][1] = 0.0;
+    g_FlightStartSpeed[client] = 0.0;
+    g_FlightDecelBudget[client] = 0.0;
+    g_TraceTickArmed[client] = false;
+}
+
 void Clear(int client)
 {
     UnhookTouch(client);
     ResetWallState(client);
+    ResetFlightState(client);
     g_Special[client] = false;
     g_Pending[client] = false;
     g_LifeAA[client] = 0.0;
     g_LifePower[client] = 0.0;
     g_LifeMinPitch[client] = 0.0;
     g_LifeLungeUp[client] = 0.0;
+    g_LifeTurnAngle[client] = 0.0;
+    g_LifeTurnRate[client] = 0.0;
     g_PendingExpire[client] = 0.0;
     g_NextWallReroll[client] = 0.0;
     g_WallSuppressUntil[client] = 0.0;
@@ -144,6 +196,7 @@ void Clear(int client)
     g_LaunchCount[client] = 0;
     g_AATicks[client] = 0;
     g_WallRerolls[client] = 0;
+    g_FlightId[client] = 0;
 }
 
 public void OnClientPutInServer(int client) { Clear(client); }
@@ -152,7 +205,13 @@ public void OnClientDisconnect(int client)
     g_TouchHooked[client] = false;
     Clear(client);
 }
-public void OnMapStart() { ResetAll(); }
+public void OnMapStart()
+{
+    g_TraceEndTime = 0.0;
+    g_TraceTargetSerial = 0;
+    g_TraceViewerSerial = 0;
+    ResetAll();
+}
 
 void ResetAll()
 {
@@ -181,6 +240,8 @@ void RollAllStats(int client)
     g_LifePower[client] = RollRange(g_PowerMin, g_PowerMax);
     g_LifeMinPitch[client] = RollRange(g_MinPitchMin, g_MinPitchMax);
     g_LifeLungeUp[client] = RollRange(g_LungeUpMin, g_LungeUpMax);
+    g_LifeTurnAngle[client] = RollRange(g_TurnAngleMin, g_TurnAngleMax);
+    g_LifeTurnRate[client] = RollRange(g_TurnRateMin, g_TurnRateMax);
 }
 
 void RollAAOnly(int client)
@@ -194,6 +255,45 @@ bool IsAIHunter(int client)
         && IsFakeClient(client)
         && GetClientTeam(client) == 3 && IsPlayerAlive(client)
         && GetEntProp(client, Prop_Send, "m_zombieClass") == 3;
+}
+
+bool IsTraceActiveFor(int client)
+{
+    if (g_TraceEndTime <= 0.0) return false;
+    if (GetGameTime() > g_TraceEndTime)
+    {
+        g_TraceEndTime = 0.0;
+        g_TraceTargetSerial = 0;
+        return false;
+    }
+    if (g_TraceTargetSerial != 0)
+    {
+        int target = GetClientFromSerial(g_TraceTargetSerial);
+        if (target == 0 || !IsAIHunter(target) || !g_Special[target])
+        {
+            g_TraceTargetSerial = 0;
+        }
+        else
+        {
+            return target == client;
+        }
+    }
+    // Auto-lock to the first active special AI Hunter during the sampling window.
+    g_TraceTargetSerial = GetClientSerial(client);
+    return true;
+}
+
+void EmitTraceLine(const char[] fmt, any ...)
+{
+    char buf[256];
+    VFormat(buf, sizeof(buf), fmt, 2);
+    PrintToServer("%s", buf);
+    if (g_TraceViewerSerial != 0)
+    {
+        int viewer = GetClientFromSerial(g_TraceViewerSerial);
+        if (viewer > 0 && IsClientInGame(viewer))
+            PrintToConsole(viewer, "%s", buf);
+    }
 }
 
 public void Event_Clear(Event event, const char[] name, bool dontBroadcast)
@@ -418,11 +518,20 @@ public void Hook_OnTouchPost(int client, int other)
     g_WallDetachStart[client] = 0.0;
 
     float now = GetGameTime();
-    if (now < g_WallSuppressUntil[client] || now < g_NextWallReroll[client]) return;
+    if (now < g_WallSuppressUntil[client] || now < g_NextWallReroll[client])
+    {
+        if (IsTraceActiveFor(client))
+            EmitTraceLine("[SpecialHunterTrace] WALL_ABSORB tick=%d #%d flight=%d AA=%.0f", GetGameTickCount(), GetClientUserId(client), g_FlightId[client], g_LifeAA[client]);
+        return;
+    }
 
+    // Passive wall touch rerolls AA only; never resets flight baseline, turn angle/rate, or decel budget.
     RollAAOnly(client);
     g_NextWallReroll[client] = now + g_WallCooldown.FloatValue;
     g_WallRerolls[client]++;
+
+    if (IsTraceActiveFor(client))
+        EmitTraceLine("[SpecialHunterTrace] WALL_REROLL tick=%d #%d flight=%d newAA=%.0f wallRerolls=%d", GetGameTickCount(), GetClientUserId(client), g_FlightId[client], g_LifeAA[client], g_WallRerolls[client]);
 }
 
 public void Event_Ability(Event event, const char[] name, bool dontBroadcast)
@@ -439,6 +548,129 @@ public void Event_Ability(Event event, const char[] name, bool dontBroadcast)
     g_PendingExpire[client] = GetGameTime() + 0.25;
 }
 
+float ComputeSignedOffsetDeg(const float baseDir[2], float vx, float vy)
+{
+    float speed = SquareRoot(vx * vx + vy * vy);
+    if (speed < FLIGHT_MIN_SPEED) return 0.0;
+    float ux = vx / speed;
+    float uy = vy / speed;
+    float dot = baseDir[0] * ux + baseDir[1] * uy;
+    float cross = baseDir[0] * uy - baseDir[1] * ux;
+    return RadToDeg(ArcTangent2(cross, dot));
+}
+
+// Compute inertial arc XY velocity for an active special lunge.
+// Longitudinal speed change is strictly gated by Source AA accelSpeed (0 when addSpeed <= 0),
+// while lateral arc steering is decoupled from addSpeed <= 0 so forward-oblique inputs (e.g. 30..85 deg)
+// can curve smoothly without creating phantom horizontal speed. Never alters Z.
+bool ComputeInertialArcXY(
+    float vx, float vy,
+    float wishX, float wishY, float accelSpeed, float aaCapacity,
+    const float baseDir[2],
+    float maxAngleDeg, float maxRateDeg, float dt,
+    bool blockReverse,
+    float &decelBudget,
+    float &outVx, float &outVy)
+{
+    float curSpeed = SquareRoot(vx * vx + vy * vy);
+    if (curSpeed < FLIGHT_MIN_SPEED) return false;
+
+    float ux = vx / curSpeed;
+    float uy = vy / curSpeed;
+
+    // Signed shortest angle delta in (-180, 180] relative to launch baseline (handles +-180 seam).
+    float dotCur = baseDir[0] * ux + baseDir[1] * uy;
+    float crossCur = baseDir[0] * uy - baseDir[1] * ux;
+    float delta = RadToDeg(ArcTangent2(crossCur, dotCur));
+
+    // Rule 6 (External force priority): if already outside [-theta, +theta], skip correction.
+    if (FloatAbs(delta) > maxAngleDeg + FLIGHT_ANGLE_EPS)
+        return false;
+
+    float deltaClamped = delta;
+    if (deltaClamped < -maxAngleDeg) deltaClamped = -maxAngleDeg;
+    else if (deltaClamped > maxAngleDeg) deltaClamped = maxAngleDeg;
+
+    // Relative wish direction in current velocity frame.
+    float wishDot = ux * wishX + uy * wishY;
+    float wishCross = ux * wishY - uy * wishX; // positive = CCW (left), matching crossCur
+
+    // Rule 2 & Rule 5: longitudinal speed change strictly uses Source AA accelSpeed (0 when addSpeed <= 0).
+    float effDvParallel = wishDot * accelSpeed;
+    if (effDvParallel < 0.0)
+    {
+        if (blockReverse)
+        {
+            effDvParallel = 0.0;
+        }
+        else
+        {
+            float wantDecel = -effDvParallel;
+            float maxDecel = decelBudget;
+            if (maxDecel > curSpeed) maxDecel = curSpeed;
+            if (maxDecel < 0.0) maxDecel = 0.0;
+            if (wantDecel > maxDecel) wantDecel = maxDecel;
+            effDvParallel = -wantDecel;
+        }
+    }
+
+    // Rule 4: preserve legitimate forward accel; lateral turning never creates extra speed.
+    float targetSpeed = curSpeed + effDvParallel;
+    if (targetSpeed < 0.0) targetSpeed = 0.0;
+
+    // Rule 2 & Rule 3: lateral arc steering decoupled from addSpeed <= 0.
+    // Pure forward (0 deg) and pure reverse (180 deg) have |wishCross| < eps => zero turn (no random side).
+    // Capped by |alphaDeg| so steering never overshoots the input direction, and scaled by aaCapacity.
+    float turnDeltaDeg = 0.0;
+    float absCross = FloatAbs(wishCross);
+    if (absCross >= FLIGHT_WISH_CROSS_EPS && targetSpeed >= FLIGHT_MIN_SPEED && aaCapacity > 0.0)
+    {
+        float alphaDeg = RadToDeg(ArcTangent2(wishCross, wishDot));
+        float desiredMag = FloatAbs(alphaDeg);
+        float maxTurnFromAA = RadToDeg(ArcTangent2(aaCapacity * absCross, targetSpeed));
+        if (maxTurnFromAA < desiredMag)
+            desiredMag = maxTurnFromAA;
+        turnDeltaDeg = (wishCross > 0.0) ? desiredMag : -desiredMag;
+    }
+
+    float maxStepDeg = maxRateDeg * dt;
+    if (maxStepDeg < 0.0) maxStepDeg = 0.0;
+
+    float minAllowed = -maxAngleDeg;
+    if (deltaClamped - maxStepDeg > minAllowed)
+        minAllowed = deltaClamped - maxStepDeg;
+
+    float maxAllowed = maxAngleDeg;
+    if (deltaClamped + maxStepDeg < maxAllowed)
+        maxAllowed = deltaClamped + maxStepDeg;
+
+    float targetDelta = deltaClamped + turnDeltaDeg;
+    if (targetDelta < minAllowed) targetDelta = minAllowed;
+    if (targetDelta > maxAllowed) targetDelta = maxAllowed;
+
+    float targetRad = DegToRad(targetDelta);
+    float cosA = Cosine(targetRad);
+    float sinA = Sine(targetRad);
+    float newUx = baseDir[0] * cosA - baseDir[1] * sinA;
+    float newUy = baseDir[0] * sinA + baseDir[1] * cosA;
+
+    outVx = newUx * targetSpeed;
+    outVy = newUy * targetSpeed;
+
+    float diffX = outVx - vx;
+    float diffY = outVy - vy;
+    if (diffX * diffX + diffY * diffY < FLIGHT_WRITE_DIFF_SQ_EPS)
+        return false;
+
+    float actualLoss = curSpeed - targetSpeed;
+    if (actualLoss > 0.0)
+    {
+        decelBudget -= actualLoss;
+        if (decelBudget < 0.0) decelBudget = 0.0;
+    }
+    return true;
+}
+
 bool ApplyLaunch(int client)
 {
     if (!CanMove(client) || (GetEntityFlags(client) & FL_ONGROUND)) return false;
@@ -446,6 +678,8 @@ bool ApplyLaunch(int client)
     GetEntPropVector(client, Prop_Data, "m_vecVelocity", velocity);
     float speed = GetVectorLength(velocity);
     if (speed < 1.0) return false;
+
+    bool wasActiveOrWall = g_FlightActive[client] || g_OnWall[client];
 
     // Suppress passive AA rerolls right after launch while preserving existing wall contact
     // (if the Hunter actually kicks off the wall, MaintainWallState clears g_OnWall after detach;
@@ -500,14 +734,46 @@ bool ApplyLaunch(int client)
     TeleportEntity(client, NULL_VECTOR, NULL_VECTOR, velocity);
     g_PreMoveVel[client] = velocity;
     g_LaunchCount[client]++;
+
+    // Record new flight baseline and deceleration budget from final launch XY.
+    float launchHoriz = SquareRoot(velocity[0] * velocity[0] + velocity[1] * velocity[1]);
+    if (launchHoriz >= FLIGHT_MIN_SPEED)
+    {
+        g_FlightActive[client] = true;
+        g_FlightBaseDir[client][0] = velocity[0] / launchHoriz;
+        g_FlightBaseDir[client][1] = velocity[1] / launchHoriz;
+        g_FlightStartSpeed[client] = launchHoriz;
+        float keep = g_MomentumKeep.FloatValue;
+        float budget = launchHoriz * (1.0 - keep);
+        if (budget < 0.0) budget = 0.0;
+        g_FlightDecelBudget[client] = budget;
+        g_FlightId[client]++;
+    }
+    else
+    {
+        ResetFlightState(client);
+    }
+
+    if (IsTraceActiveFor(client))
+    {
+        float baseYaw = launchHoriz >= FLIGHT_MIN_SPEED ? RadToDeg(ArcTangent2(velocity[1], velocity[0])) : 0.0;
+        EmitTraceLine(
+            "[SpecialHunterTrace] LAUNCH tick=%d #%d flight=%d wallKick=%d baseYaw=%.1f S0=%.1f vel=(%.1f,%.1f,%.1f) AA=%.0f power=%.0f theta=%.1f omega=%.1f budget=%.1f",
+            GetGameTickCount(), GetClientUserId(client), g_FlightId[client], wasActiveOrWall,
+            baseYaw, launchHoriz, velocity[0], velocity[1], velocity[2],
+            g_LifeAA[client], power, g_LifeTurnAngle[client], g_LifeTurnRate[client], g_FlightDecelBudget[client]);
+    }
     return true;
 }
 
 public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3], float angles[3], int &weapon, int &subtype, int &cmdnum, int &tickcount, int &seed, int mouse[2])
 {
+    g_TraceTickArmed[client] = false;
+
     if (!CanMove(client))
     {
         if (g_OnWall[client]) ResetWallState(client);
+        if (g_FlightActive[client]) ResetFlightState(client);
         return Plugin_Continue;
     }
 
@@ -515,6 +781,11 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
     float velocity[3];
     GetEntPropVector(client, Prop_Data, "m_vecVelocity", velocity);
     g_PreMoveVel[client] = velocity;
+
+    // Landing clears current flight state without cancelling a queued lunge.
+    bool onGround = (GetEntityFlags(client) & FL_ONGROUND) != 0;
+    if (onGround && g_FlightActive[client])
+        ResetFlightState(client);
 
     // Do not touch velocity while a lunge is pending execution.
     if (g_Pending[client])
@@ -525,7 +796,7 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
             return Plugin_Continue;
     }
 
-    if (GetEntityFlags(client) & FL_ONGROUND) return Plugin_Continue;
+    if (onGround) return Plugin_Continue;
 
     // Pre-movement Source-style horizontal AirAccelerate supplement.
     float extra = g_LifeAA[client] - g_NativeAA.FloatValue;
@@ -556,9 +827,7 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
     if (wishSpeed > maxSpeed) wishSpeed = maxSpeed;
 
     float capped = wishSpeed < 30.0 ? wishSpeed : 30.0;
-
     float addSpeed = capped - (velocity[0] * wish[0] + velocity[1] * wish[1]);
-    if (addSpeed <= 0.0) return Plugin_Continue;
 
     float friction = 1.0;
     if (g_HasSurfaceFriction)
@@ -567,15 +836,66 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
         if (sf > 0.0) friction = sf;
     }
 
-    float accelSpeed = extra * wishSpeed * GetTickInterval() * friction;
-    if (accelSpeed > addSpeed) accelSpeed = addSpeed;
+    float dt = GetTickInterval();
+    float aaCapacity = extra * wishSpeed * dt * friction;
 
-    velocity[0] += wish[0] * accelSpeed;
-    velocity[1] += wish[1] * accelSpeed;
-    TeleportEntity(client, NULL_VECTOR, NULL_VECTOR, velocity);
-    // Keep best-effort velocity cache synced with this plugin's AA adjustment.
-    g_PreMoveVel[client] = velocity;
-    g_AATicks[client]++;
+    float preVx = velocity[0];
+    float preVy = velocity[1];
+
+    if (g_FlightActive[client])
+    {
+        // Decouple lateral arc steering from addSpeed <= 0; only longitudinal speed change uses accelSpeed.
+        float accelSpeed = 0.0;
+        if (addSpeed > 0.0)
+        {
+            accelSpeed = aaCapacity;
+            if (accelSpeed > addSpeed) accelSpeed = addSpeed;
+        }
+
+        float newVx, newVy;
+        bool wrote = false;
+        if (ComputeInertialArcXY(
+            preVx, preVy,
+            wish[0], wish[1], accelSpeed, aaCapacity,
+            g_FlightBaseDir[client],
+            g_LifeTurnAngle[client], g_LifeTurnRate[client], dt,
+            g_BlockReverse.BoolValue,
+            g_FlightDecelBudget[client],
+            newVx, newVy))
+        {
+            velocity[0] = newVx;
+            velocity[1] = newVy;
+            TeleportEntity(client, NULL_VECTOR, NULL_VECTOR, velocity);
+            g_PreMoveVel[client] = velocity;
+            g_AATicks[client]++;
+            wrote = true;
+        }
+
+        if (IsTraceActiveFor(client))
+        {
+            g_TraceTickArmed[client] = true;
+            g_TraceTickWrote[client] = wrote;
+            g_TraceWishYaw[client] = RadToDeg(ArcTangent2(wish[1], wish[0]));
+            g_TracePreXY[client][0] = preVx;
+            g_TracePreXY[client][1] = preVy;
+            g_TraceWriteXY[client][0] = velocity[0];
+            g_TraceWriteXY[client][1] = velocity[1];
+            g_TraceWriteZ[client] = velocity[2];
+        }
+    }
+    else
+    {
+        // Non-pounce airborne state: keep original Source AA condition without inheriting prior lunge sector.
+        if (addSpeed <= 0.0) return Plugin_Continue;
+        float accelSpeed = aaCapacity;
+        if (accelSpeed > addSpeed) accelSpeed = addSpeed;
+        velocity[0] += wish[0] * accelSpeed;
+        velocity[1] += wish[1] * accelSpeed;
+        TeleportEntity(client, NULL_VECTOR, NULL_VECTOR, velocity);
+        g_PreMoveVel[client] = velocity;
+        g_AATicks[client]++;
+    }
+
     return Plugin_Continue;
 }
 
@@ -583,8 +903,28 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
 {
     if (!g_Special[client]) return;
 
-    // 1) Maintain/clear wall-contact state on every tick (never blocked by !g_Pending).
+    if (g_TraceTickArmed[client])
+    {
+        g_TraceTickArmed[client] = false;
+        if (IsTraceActiveFor(client))
+        {
+            float postVel[3];
+            GetEntPropVector(client, Prop_Data, "m_vecVelocity", postVel);
+            float delta = g_FlightActive[client] ? ComputeSignedOffsetDeg(g_FlightBaseDir[client], postVel[0], postVel[1]) : 0.0;
+            EmitTraceLine(
+                "[SpecialHunterTrace] TICK tick=%d #%d flight=%d wishYaw=%.1f pre=(%.1f,%.1f) write=(%.1f,%.1f) post=(%.1f,%.1f) z=%.1f wrote=%d delta=%.1f budget=%.1f",
+                GetGameTickCount(), GetClientUserId(client), g_FlightId[client], g_TraceWishYaw[client],
+                g_TracePreXY[client][0], g_TracePreXY[client][1],
+                g_TraceWriteXY[client][0], g_TraceWriteXY[client][1],
+                postVel[0], postVel[1], g_TraceWriteZ[client],
+                g_TraceTickWrote[client], delta, g_FlightDecelBudget[client]);
+        }
+    }
+
+    // 1) Maintain/clear wall-contact and flight states on every tick (never blocked by !g_Pending).
     MaintainWallState(client);
+    if (g_FlightActive[client] && (!CanMove(client) || (GetEntityFlags(client) & FL_ONGROUND)))
+        ResetFlightState(client);
 
     // 2) Handle pending lunge / active wall-kick launch.
     if (!g_Pending[client]) return;
@@ -604,19 +944,74 @@ public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float
 public Action Command_Status(int client, int args)
 {
     ReplyToCommand(client,
-        "[SpecialHunter] chance=%.1f%% rerollLunge=%d rerollWall=%d(cd=%.2fs detach=%.2fs) AA=[%.0f..%.0f] power=[%.0f..%.0f] minPitch=[%.1f..%.1f] lungeUp=[%.0f..%.0f] (nativeAA=%.1f)",
+        "[SpecialHunter] v1.5.1 chance=%.1f%% rerollLunge=%d rerollWall=%d(cd=%.2fs detach=%.2fs) AA=[%.0f..%.0f] power=[%.0f..%.0f] minPitch=[%.1f..%.1f] lungeUp=[%.0f..%.0f] turnAngle=[%.1f..%.1f] turnRate=[%.1f..%.1f] keep=%.2f blockRev=%d (nativeAA=%.1f)",
         g_Chance.FloatValue, g_RerollOnLunge.IntValue, g_RerollOnWall.IntValue, g_WallCooldown.FloatValue, g_WallDetachTime.FloatValue,
         g_AAMin.FloatValue, g_AAMax.FloatValue, g_PowerMin.FloatValue, g_PowerMax.FloatValue,
         g_MinPitchMin.FloatValue, g_MinPitchMax.FloatValue, g_LungeUpMin.FloatValue, g_LungeUpMax.FloatValue,
-        g_NativeAA.FloatValue);
+        g_TurnAngleMin.FloatValue, g_TurnAngleMax.FloatValue, g_TurnRateMin.FloatValue, g_TurnRateMax.FloatValue,
+        g_MomentumKeep.FloatValue, g_BlockReverse.IntValue, g_NativeAA.FloatValue);
 
     for (int i = 1; i <= MaxClients; i++)
     {
         if (!IsAIHunter(i)) continue;
+        float curDelta = 0.0;
+        if (g_FlightActive[i])
+        {
+            float velocity[3];
+            GetEntPropVector(i, Prop_Data, "m_vecVelocity", velocity);
+            curDelta = ComputeSignedOffsetDeg(g_FlightBaseDir[i], velocity[0], velocity[1]);
+        }
         ReplyToCommand(client,
-            "[SpecialHunter] #%d %N special=%d onWall=%d AA=%.0f power=%.0f minPitch=%.1f lungeUp=%.0f launches=%d wallRerolls=%d aaTicks=%d",
-            GetClientUserId(i), i, g_Special[i], g_OnWall[i], g_LifeAA[i], g_LifePower[i], g_LifeMinPitch[i], g_LifeLungeUp[i],
+            "[SpecialHunter] #%d %N special=%d onWall=%d flight=%d(%d) AA=%.0f power=%.0f minPitch=%.1f lungeUp=%.0f theta=%.1f omega=%.1f delta=%.1f budget=%.1f launches=%d wallRerolls=%d aaTicks=%d",
+            GetClientUserId(i), i, g_Special[i], g_OnWall[i], g_FlightActive[i], g_FlightId[i],
+            g_LifeAA[i], g_LifePower[i], g_LifeMinPitch[i], g_LifeLungeUp[i],
+            g_LifeTurnAngle[i], g_LifeTurnRate[i], curDelta, g_FlightDecelBudget[i],
             g_LaunchCount[i], g_WallRerolls[i], g_AATicks[i]);
     }
+    return Plugin_Handled;
+}
+
+public Action Command_Trace(int client, int args)
+{
+    if (args < 1)
+    {
+        float rem = g_TraceEndTime > GetGameTime() ? (g_TraceEndTime - GetGameTime()) : 0.0;
+        ReplyToCommand(client, "[SpecialHunter] Usage: sm_hunter_special_trace <seconds> [userid] (0=stop). Active remaining=%.1fs", rem);
+        return Plugin_Handled;
+    }
+
+    char arg1[16];
+    GetCmdArg(1, arg1, sizeof(arg1));
+    float duration = StringToFloat(arg1);
+    if (duration <= 0.0)
+    {
+        g_TraceEndTime = 0.0;
+        g_TraceTargetSerial = 0;
+        g_TraceViewerSerial = 0;
+        ReplyToCommand(client, "[SpecialHunter] Trace stopped.");
+        return Plugin_Handled;
+    }
+
+    if (duration > 60.0) duration = 60.0;
+
+    int targetSerial = 0;
+    if (args >= 2)
+    {
+        char arg2[16];
+        GetCmdArg(2, arg2, sizeof(arg2));
+        int userid = StringToInt(arg2);
+        int target = GetClientOfUserId(userid);
+        if (target <= 0 || !IsAIHunter(target) || !g_Special[target])
+        {
+            ReplyToCommand(client, "[SpecialHunter] Userid #%d is not a living special AI Hunter.", userid);
+            return Plugin_Handled;
+        }
+        targetSerial = GetClientSerial(target);
+    }
+
+    g_TraceEndTime = GetGameTime() + duration;
+    g_TraceTargetSerial = targetSerial;
+    g_TraceViewerSerial = client > 0 ? GetClientSerial(client) : 0;
+    ReplyToCommand(client, "[SpecialHunter] Trace armed for %.1fs (targetSerial=%d; 0=auto-lock first special AI Hunter).", duration, targetSerial);
     return Plugin_Handled;
 }
