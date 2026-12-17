@@ -111,13 +111,13 @@ public void OnPluginStart()
     g_AAMin = CreateConVar("sm_hunter_special_aa_min", "1000.0", "Minimum target air acceleration for special AI Hunters.", FCVAR_NONE, true, 0.0, true, 10000.0);
     g_AAMax = CreateConVar("sm_hunter_special_aa_max", "2000.0", "Maximum target air acceleration for special AI Hunters.", FCVAR_NONE, true, 0.0, true, 10000.0);
 
-    g_PowerMin = CreateConVar("sm_hunter_special_power_min", "600.0", "Minimum launch vector magnitude, units/sec.", FCVAR_NONE, true, 1.0, true, 5000.0);
+    g_PowerMin = CreateConVar("sm_hunter_special_power_min", "750.0", "Minimum launch vector magnitude, units/sec.", FCVAR_NONE, true, 1.0, true, 5000.0);
     g_PowerMax = CreateConVar("sm_hunter_special_power_max", "850.0", "Maximum launch vector magnitude, units/sec.", FCVAR_NONE, true, 1.0, true, 5000.0);
 
     g_MinPitchMin = CreateConVar("sm_hunter_special_min_pitch_min", "18.0", "Minimum upward launch pitch lower bound in degrees (0=off).", FCVAR_NONE, true, 0.0, true, 75.0);
     g_MinPitchMax = CreateConVar("sm_hunter_special_min_pitch_max", "32.0", "Minimum upward launch pitch upper bound in degrees (0=off).", FCVAR_NONE, true, 0.0, true, 75.0);
 
-    g_LungeUpMin = CreateConVar("sm_hunter_special_lunge_up_min", "20.0", "Minimum extra upward Z velocity on launch, units/sec (0=off).", FCVAR_NONE, true, 0.0, true, 2000.0);
+    g_LungeUpMin = CreateConVar("sm_hunter_special_lunge_up_min", "120.0", "Minimum extra upward Z velocity on launch, units/sec (0=off).", FCVAR_NONE, true, 0.0, true, 2000.0);
     g_LungeUpMax = CreateConVar("sm_hunter_special_lunge_up_max", "220.0", "Maximum extra upward Z velocity on launch, units/sec (0=off).", FCVAR_NONE, true, 0.0, true, 2000.0);
 
     g_TurnAngleMin = CreateConVar("sm_hunter_special_turn_angle_min", "0.0", "Minimum shared left/right turn half-angle in degrees per lunge (0..90).", FCVAR_NONE, true, 0.0, true, 90.0);
